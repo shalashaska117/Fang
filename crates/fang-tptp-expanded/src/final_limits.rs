@@ -7,6 +7,7 @@ use super::Limits;
 
 pub const CERTIFICATE_BYTES: usize = 5_081_233;
 pub const NAMING_THRESHOLD: usize = 8;
+pub const BRIDGE_LITERALS: usize = 512;
 
 pub fn final_limits() -> Limits {
     let mut limits = Limits::default();
@@ -16,19 +17,20 @@ pub fn final_limits() -> Limits {
     limits.input.input.max_term_nodes = bytes;
     limits.input.max_formula_nodes = bytes;
     limits.input.max_binders = bytes;
-    limits.input.max_formula_depth = 2_984;
+    limits.input.max_formula_depth = 4_096;
     limits.preprocessing.max_declarations = 65_536;
     limits.preprocessing.max_functions = 83_412;
     limits.preprocessing.max_skolem_symbols = 30_675;
-    limits.preprocessing.core.max_formula_depth = 2_984;
+    limits.preprocessing.core.max_formula_depth = 4_096;
+    limits.preprocessing.core.max_formula_nodes = 20_000;
     limits.preprocessing.core.max_term_depth = 64;
-    let stored = 7_943_814;
+    let stored = 16_000_000;
     limits.preprocessing.core.max_stored_nodes = stored;
-    limits.preprocessing.core.max_operations = 16_000_000;
+    limits.preprocessing.core.max_operations = 32_000_000;
     limits.preprocessing.core.max_clauses = stored;
     limits.preprocessing.core.max_literals = stored;
     limits.max_predicates = 74_339;
-    limits.max_bridge_literals = 256;
+    limits.use_bridge_width(BRIDGE_LITERALS);
     limits
 }
 
@@ -81,6 +83,10 @@ mod tests {
             .split_once('}')
             .unwrap()
             .0;
+        assert_eq!(
+            limits.preprocessing.core.max_formula_nodes,
+            literal(core, "max_formula_nodes")
+        );
         assert_eq!(
             limits.preprocessing.core.max_term_depth,
             literal(core, "max_term_depth")

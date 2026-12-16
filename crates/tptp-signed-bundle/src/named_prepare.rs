@@ -23,6 +23,7 @@ pub fn prepare_bundle_task_named(
         threshold,
     )
     .map_err(Error::Signed)?;
+    let prepared = with_files(&flat, prepared);
     Ok((flat, prepared))
 }
 
@@ -49,5 +50,6 @@ pub fn prepare_cited_task_named(
         threshold,
     )
     .map_err(Error::Signed)?;
+    let prepared = with_files(&kept, prepared);
     Ok((citations, kept, prepared))
 }

@@ -34,7 +34,7 @@ pub fn parser(public: bool) -> Parser {
              or fallback between profiles, and the older profiles keep their own defaults. For v8 input the \
              default check is compiled: only the compiled Lean checker can accept a result, and the Lean compiler \
              and runtime are trusted. --check kernel is opt-in and needs at least {kernel}; when the installation \
-             has kernel mode, single-file axiom input is replayed in the Lean kernel. --check none reports the \
+             has kernel mode, single-file axiom input is replayed in the Lean kernel. --casc (alias: --check none) reports the \
              producer's result without any checker; it is never the default. Every run names its checking mode in \
              a comment line before the status. --output tstp requests a CNFRefutation or FiniteModel document \
              after acceptance. Export support depends on the input route and the installed exporters; a positive \
@@ -85,12 +85,32 @@ pub fn parser(public: bool) -> Parser {
         )
         .choices(&["compiled", "kernel", "none"])
         .option(
+            "--casc",
+            Kind::Flag,
+            Default::flag(),
+            "run the engine without Lean checking (alias for --check none); results are labelled unchecked",
+        )
+        .option(
             "--output",
             Kind::Text,
             Default::text("status"),
             "SZS status only, or status plus a refutation or finite model document when supported (default: %(default)s)",
         )
         .choices(&["status", "tstp"])
+        .option(
+            "--infinite-model-seconds",
+            Kind::Float,
+            Default::none(),
+            "seconds for the infinite-model step, including checking and all goals, in place of its default slice; not available with --check kernel (default: 2/60 of the wall budget, at least 1 s)",
+        )
+        .option(
+            "--search-workers", Kind::Int, Default::int(1),
+            "concurrent refutation workers, from 1 to 8 (default: 1, sequential); requires --search-cpu-ms above 1 worker",
+        )
+        .option(
+            "--search-cpu-ms", Kind::Int, Default::none(),
+            "aggregate sampled worker CPU milliseconds per producer invocation, including both cited passes; 1 to 86400000, requires parallel workers",
+        )
         .option(
             "--max-solution-bytes",
             Kind::Int,
@@ -150,6 +170,15 @@ pub enum Parsed {
     Refused(Refusal),
 }
 
+/// The input path of a command line that parses but is refused by a range check, so that the refused run is named
+/// after its problem; None when the line does not parse.
+pub fn input_of(argv: &[String]) -> Option<std::path::PathBuf> {
+    match parser(true).parse(argv) {
+        Outcome::Values(values) => values.text("input").map(std::path::PathBuf::from),
+        _ => None,
+    }
+}
+
 /// Parse and range-check the command line, as the Python `arguments` did. `help` alone means `--help`.
 pub fn arguments(argv: &[String], public: bool) -> Parsed {
     let argv: Vec<String> = if public && argv == ["help"] {
@@ -162,6 +191,11 @@ pub fn arguments(argv: &[String], public: bool) -> Parsed {
         Outcome::Help(text) => return Parsed::Help(text),
         Outcome::Error(message) => return Parsed::Refused(message),
     };
+    if values.flag("casc") && matches!(values.text("check"), Some("compiled" | "kernel")) {
+        return Parsed::Refused(
+            "--casc cannot be combined with --check compiled or --check kernel".to_string(),
+        );
+    }
     if values.text("profile") != Some("v8") {
         return Parsed::Refused(format!(
             "--profile {} is dispatched by the fang launcher, not by the v8 adapter",
@@ -169,12 +203,39 @@ pub fn arguments(argv: &[String], public: bool) -> Parsed {
         ));
     }
     let wall = values.float("wall_seconds").unwrap_or(f64::NAN);
+    let workers = values.int("search_workers").unwrap_or(1);
+    if !(1..=8).contains(&workers) {
+        return Parsed::Refused("search-workers must be between 1 and 8".into());
+    }
+    let cpu = values.int("search_cpu_ms");
+    if workers > 1 && cpu.is_none_or(|value| !(1..=86_400_000).contains(&value)) {
+        return Parsed::Refused(
+            "parallel search requires search-cpu-ms between 1 and 86400000".into(),
+        );
+    }
+    if workers == 1 && cpu.is_some() {
+        return Parsed::Refused("search-cpu-ms requires search-workers above 1".into());
+    }
     if !wall.is_finite() || !(0.25..=86400.0).contains(&wall) {
         return Parsed::Refused(
             "wall-seconds must be finite and between 0.25 and 86400".to_string(),
         );
     }
     let memory = values.int("memory_mib").unwrap_or(-1);
+    if let Some(seconds) = values.float("infinite_model_seconds") {
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return Parsed::Refused("infinite-model-seconds must be finite and positive".into());
+        }
+        // Infinite models have no kernel replay. With --casc the slice applies to the unchecked step, and with
+        // --output tstp an accepted infinite model gives its status without a document.
+        if values.text("check") == Some("kernel") {
+            return Parsed::Refused(
+                "infinite-model-seconds is not available with --check kernel (infinite models have no kernel \
+                 replay)"
+                    .into(),
+            );
+        }
+    }
     if !(16..=1 << 20).contains(&memory) {
         return Parsed::Refused("memory-mib must be between 16 and 1048576".to_string());
     }
@@ -217,12 +278,96 @@ mod tests {
     }
 
     #[test]
+    fn infinite_model_slice_is_bounded_and_refused_only_with_kernel_replay() {
+        for value in ["0", "-1", "nan", "inf"] {
+            assert!(matches!(
+                arguments(&strings(&["p.p", "--infinite-model-seconds", value]), true),
+                Parsed::Refused(_)
+            ));
+        }
+        for extra in [
+            vec!["--check", "kernel"],
+            vec!["--check", "kernel", "--output", "tstp"],
+        ] {
+            let mut args = vec!["p.p", "--infinite-model-seconds", "2"];
+            args.extend(extra);
+            assert_eq!(
+                refusal(&args),
+                "infinite-model-seconds is not available with --check kernel (infinite models have no kernel replay)"
+            );
+        }
+        // The slice overrides the default one in compiled mode with either output, and in unchecked mode.
+        for extra in [
+            vec![],
+            vec!["--check", "compiled"],
+            vec!["--output", "tstp"],
+            vec!["--check", "none"],
+            vec!["--casc"],
+        ] {
+            let mut args = vec!["p.p", "--infinite-model-seconds", "2"];
+            args.extend(extra);
+            assert!(matches!(
+                arguments(&strings(&args), true),
+                Parsed::Values(_)
+            ));
+        }
+        let Parsed::Values(values) = arguments(&strings(&["p.p"]), true) else {
+            panic!("default args");
+        };
+        assert_eq!(values.float("infinite_model_seconds"), None);
+        let Parsed::Values(values) =
+            arguments(&strings(&["p.p", "--infinite-model-seconds", "2"]), true)
+        else {
+            panic!("opt-in args");
+        };
+        assert_eq!(values.float("infinite_model_seconds"), Some(2.0));
+    }
+
+    #[test]
     fn help_matches_final_public_fixture() {
         // Final public help; the frozen Python parity fixture remains in v8-help-public.txt.
         if std::env::var_os("COLUMNS").is_some() {
             return;
         }
         assert_eq!(parser(true).help(), HELP);
+    }
+
+    #[test]
+    fn casc_refuses_checked_modes_in_either_order() {
+        for mode in ["compiled", "kernel"] {
+            for items in [
+                vec!["p.p", "--casc", "--check", mode],
+                vec!["p.p", "--check", mode, "--casc"],
+            ] {
+                assert_eq!(
+                    refusal(&items),
+                    "--casc cannot be combined with --check compiled or --check kernel"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_workers_require_an_explicit_cpu_budget() {
+        for items in [
+            vec!["p.p", "--search-workers", "0"],
+            vec!["p.p", "--search-workers", "9"],
+            vec!["p.p", "--search-workers", "2"],
+            vec!["p.p", "--search-workers", "2", "--search-cpu-ms", "0"],
+            vec!["p.p", "--search-cpu-ms", "1000"],
+        ] {
+            assert!(matches!(
+                arguments(&strings(&items), true),
+                Parsed::Refused(_)
+            ));
+        }
+        assert!(matches!(
+            arguments(
+                &strings(&["p.p", "--search-workers", "2", "--search-cpu-ms", "1000"]),
+                true
+            ),
+            Parsed::Values(_)
+        ));
     }
 
     #[test]

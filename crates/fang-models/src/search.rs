@@ -13,6 +13,11 @@ pub struct Model {
     /// Row-major cells of every function symbol, first argument most significant.
     pub functions: Vec<Vec<u32>>,
     pub predicates: Vec<Vec<bool>>,
+    /// For each function symbol, a bound per argument position: an argument at or above it reads as element 0.
+    /// Empty when nothing is known.
+    pub function_bounds: Vec<Vec<u32>>,
+    /// The same for each predicate symbol.
+    pub predicate_bounds: Vec<Vec<u32>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,6 +177,7 @@ pub fn power(base: u64, exponent: usize) -> Option<u64> {
 struct Layout {
     size: u32,
     function_base: Vec<u64>,
+    function_aux_base: Vec<u64>,
     predicate_base: Vec<u64>,
     variables: u64,
 }
@@ -198,9 +204,17 @@ impl Layout {
                 next = next.checked_add(power(n, arity)?)?;
             }
         }
+        let mut function_aux_base = Vec::with_capacity(signature.functions.len());
+        for (&arity, &active) in signature.functions.iter().zip(&signature.active_functions) {
+            function_aux_base.push(next);
+            if active && size >= SEQUENTIAL_CELL_THRESHOLD {
+                next = next.checked_add(power(n, arity)?.checked_mul(n - 1)?)?;
+            }
+        }
         Some(Layout {
             size,
             function_base,
+            function_aux_base,
             predicate_base,
             variables: next,
         })
@@ -211,6 +225,35 @@ impl Layout {
             index * self.size as u64 + assignment[item as usize] as u64
         })
     }
+}
+
+// Keep the smaller pairwise encoding for small domains. Larger cells use the
+// sequential at-most-one counter from Sinz, CP 2005, section 2:
+// https://www.carstensinz.de/papers/CP-2005.pdf
+// The auxiliary prefix bits never appear in the extracted interpretation.
+const SEQUENTIAL_CELL_THRESHOLD: u32 = 16;
+
+fn sequential_at_most_one(solver: &mut Solver, base: u64, aux: u64, size: u32) {
+    debug_assert!(size >= 2);
+    solver.add_clause(&[sat::negative(base as u32), sat::positive(aux as u32)]);
+    for value in 1..u64::from(size) - 1 {
+        solver.add_clause(&[
+            sat::negative((base + value) as u32),
+            sat::positive((aux + value) as u32),
+        ]);
+        solver.add_clause(&[
+            sat::negative((aux + value - 1) as u32),
+            sat::positive((aux + value) as u32),
+        ]);
+        solver.add_clause(&[
+            sat::negative((base + value) as u32),
+            sat::negative((aux + value - 1) as u32),
+        ]);
+    }
+    solver.add_clause(&[
+        sat::negative((base + u64::from(size) - 1) as u32),
+        sat::negative((aux + u64::from(size) - 2) as u32),
+    ]);
 }
 
 /// The largest value each constant may take under the least-number symmetry: its position among the active
@@ -255,7 +298,12 @@ fn estimate(size: u32, signature: &Signature, clauses: &[FlatClause]) -> Option<
         .filter(|(_, active)| **active)
     {
         let cells = power(n, arity)?;
-        total = total.checked_add(cells.checked_mul(n + n * n.saturating_sub(1))?)?;
+        let cell_literals = if size >= SEQUENTIAL_CELL_THRESHOLD {
+            n.checked_mul(7)?.checked_sub(8)?
+        } else {
+            n.checked_mul(n)?
+        };
+        total = total.checked_add(cells.checked_mul(cell_literals)?)?;
     }
     let ceiling = ceilings(signature);
     for clause in clauses {
@@ -288,12 +336,17 @@ fn ground(
                 .map(|value| sat::positive((base + value) as u32))
                 .collect();
             solver.add_clause(&at_least);
-            for first in 0..n as u64 {
-                for second in first + 1..n as u64 {
-                    solver.add_clause(&[
-                        sat::negative((base + first) as u32),
-                        sat::negative((base + second) as u32),
-                    ]);
+            if n >= SEQUENTIAL_CELL_THRESHOLD {
+                let aux = layout.function_aux_base[symbol] + cell * (u64::from(n) - 1);
+                sequential_at_most_one(solver, base, aux, n);
+            } else {
+                for first in 0..n as u64 {
+                    for second in first + 1..n as u64 {
+                        solver.add_clause(&[
+                            sat::negative((base + first) as u32),
+                            sat::negative((base + second) as u32),
+                        ]);
+                    }
                 }
             }
         }
@@ -335,7 +388,7 @@ fn ground(
         let mut steps = 0u64;
         loop {
             steps += 1;
-            if steps.is_multiple_of(65536) && Instant::now() >= deadline {
+            if steps.is_multiple_of(65536) && crate::cli_io::past(deadline) {
                 return Err("time");
             }
             literals.clear();
@@ -459,6 +512,8 @@ fn extract(layout: &Layout, signature: &Signature, solver: &Solver) -> Model {
         size: layout.size,
         functions,
         predicates,
+        function_bounds: Vec::new(),
+        predicate_bounds: Vec::new(),
     }
 }
 
@@ -485,6 +540,9 @@ fn prepare(
 ) -> Result<(Layout, Solver), &'static str> {
     let estimate = estimate(size, signature, clauses).ok_or("instance size")?;
     if estimate > options.literal_budget as u64 {
+        return Err("instance size");
+    }
+    if planned(size, signature, clauses) > options.memory_bytes {
         return Err("instance size");
     }
     let layout = Layout::new(size, signature).ok_or("instance size")?;
@@ -525,11 +583,13 @@ fn attempt(
     let used = solver.conflicts - before;
     if options.trace {
         eprintln!(
-            "trace: size {} budget {} outcome {:?} conflicts {} literals {} seconds {:.3}",
+            "trace: size {} budget {} outcome {:?} conflicts {} decisions {} propagations {} literals {} seconds {:.3}",
             open.size,
             conflicts,
             outcome,
             solver.conflicts,
+            solver.decisions,
+            solver.propagations,
             solver.stored_literals(),
             started.elapsed().as_secs_f64()
         );
@@ -537,10 +597,41 @@ fn attempt(
     let step = match outcome {
         Outcome::Satisfiable => Step::Model(extract(layout, signature, solver)),
         Outcome::Unsatisfiable => Step::Refuted,
-        Outcome::Stopped if Instant::now() >= options.deadline => Step::Stop("time"),
+        Outcome::Stopped if crate::cli_io::past(options.deadline) => Step::Stop("time"),
         Outcome::Stopped => Step::Deferred,
     };
     (step, used)
+}
+
+/// One conflict slice on a restricted signature. Failure says nothing about the original task.
+pub(crate) fn probe(
+    signature: &Signature,
+    clauses: &[FlatClause],
+    options: &Options,
+) -> Option<Model> {
+    let mut open = Open {
+        size: options.from,
+        state: None,
+        budget: options.initial_conflicts,
+    };
+    let needed = planned(open.size, signature, clauses);
+    if needed > options.memory_bytes {
+        return None;
+    }
+    crate::cli_io::count(needed);
+    let result = attempt(
+        &mut open,
+        signature,
+        clauses,
+        options,
+        options.initial_conflicts.max(1),
+    );
+    drop(open);
+    crate::cli_io::count(0);
+    match result.0 {
+        Step::Model(model) => Some(model),
+        _ => None,
+    }
 }
 
 /// Bytes held by the grounded sizes set aside.
@@ -551,9 +642,106 @@ fn held(pending: &[Open]) -> u64 {
         .sum()
 }
 
-/// Planned bytes of a new size: about 16 bytes per ground literal with clause headers and watches.
+/// Scheduling estimate, not an RSS bound: clause storage plus all SAT variables,
+/// including sequential-counter auxiliaries. Allow two watch-list headers and
+/// 48 bytes for the variable arrays and decision-level bookkeeping per variable.
 fn planned(size: u32, signature: &Signature, clauses: &[FlatClause]) -> u64 {
-    estimate(size, signature, clauses).map_or(u64::MAX, |literals| literals.saturating_mul(16))
+    let Some(layout) = Layout::new(size, signature) else {
+        return u64::MAX;
+    };
+    let variable_bytes = (2 * std::mem::size_of::<Vec<u32>>() + 48) as u64;
+    estimate(size, signature, clauses).map_or(u64::MAX, |literals| {
+        literals
+            .saturating_mul(16)
+            .saturating_add(layout.variables.saturating_mul(variable_bytes))
+    })
+}
+
+/// A lower bound on the domain size of every model: the size of a set of constants that unit clauses `c != d` make
+/// pairwise distinct, found greedily (flat form `c != x | d != x`). Returns at least 1.
+pub fn distinct_constants(signature: &Signature, clauses: &[FlatClause]) -> u32 {
+    let mut neighbours: std::collections::BTreeMap<u32, std::collections::BTreeSet<u32>> =
+        std::collections::BTreeMap::new();
+    for clause in clauses {
+        let [
+            Flat::Function {
+                positive: false,
+                symbol: first,
+                arguments: first_arguments,
+                value: first_value,
+            },
+            Flat::Function {
+                positive: false,
+                symbol: second,
+                arguments: second_arguments,
+                value: second_value,
+            },
+        ] = clause.literals.as_slice()
+        else {
+            continue;
+        };
+        if first == second
+            || first_value != second_value
+            || !first_arguments.is_empty()
+            || !second_arguments.is_empty()
+            || signature.functions[*first as usize] != 0
+            || signature.functions[*second as usize] != 0
+        {
+            continue;
+        }
+        neighbours.entry(*first).or_default().insert(*second);
+        neighbours.entry(*second).or_default().insert(*first);
+    }
+    let mut order: Vec<u32> = neighbours.keys().copied().collect();
+    order.sort_by_key(|constant| std::cmp::Reverse(neighbours[constant].len()));
+    let mut best = 1usize;
+    // Each start grows one clique by the constants of highest degree adjacent to all of it; a start whose degree
+    // cannot beat the best clique ends the search. At most 64 starts keep this linear in practice.
+    for &start in order.iter().take(64) {
+        if neighbours[&start].len() < best {
+            break;
+        }
+        let mut clique = vec![start];
+        for &candidate in &order {
+            if candidate != start
+                && clique
+                    .iter()
+                    .all(|member| neighbours[member].contains(&candidate))
+            {
+                clique.push(candidate);
+            }
+        }
+        best = best.max(clique.len());
+    }
+    best as u32
+}
+
+/// Whether the equal-size instance at `size` passes the checks `prepare` makes before grounding it, with the given
+/// literal and planned-byte budgets.
+pub fn fits(
+    size: u32,
+    signature: &Signature,
+    clauses: &[FlatClause],
+    literal_budget: usize,
+    memory_bytes: u64,
+) -> bool {
+    estimate(size, signature, clauses).is_some_and(|literals| literals <= literal_budget as u64)
+        && planned(size, signature, clauses) <= memory_bytes
+        && Layout::new(size, signature)
+            .is_some_and(|layout| layout.variables <= u32::MAX as u64 / 2)
+}
+
+/// The installed engine's estimate of the instance at one domain size: ground literals (None on overflow) and the
+/// planned bytes it compares with the memory budget. For measurements.
+pub fn instance_estimate(
+    size: u32,
+    signature: &Signature,
+    clauses: &[FlatClause],
+) -> (Option<u64>, u64) {
+    (
+        estimate(size, signature, clauses),
+        planned(size, signature, clauses),
+    )
 }
 
 /// Search sizes `from..=to` for a model of the flat clauses over the given signature. Each size starts with a small
@@ -574,7 +762,7 @@ pub fn search(signature: &Signature, clauses: &[FlatClause], options: &Options) 
         let mut opened = 0u64;
         let mut deferred = 0;
         while blocked.is_none() && next <= options.to && (deferred == 0 || opened < allowance) {
-            if Instant::now() >= options.deadline {
+            if crate::cli_io::past(options.deadline) {
                 return Search::Stopped {
                     size: lowest(&pending, next),
                     reason: "time",
@@ -593,7 +781,11 @@ pub fn search(signature: &Signature, clauses: &[FlatClause], options: &Options) 
                 state: None,
                 budget: initial,
             };
+            // What the solvers hold by their count, for a caller that runs this search on a thread (`cli_io::count`):
+            // before the attempt the held solvers and the estimate of the new instance, after it the measure.
+            crate::cli_io::count(held(&pending).saturating_add(needed));
             let (step, used) = attempt(&mut open, signature, clauses, options, initial);
+            crate::cli_io::count(held(&pending).saturating_add(held(std::slice::from_ref(&open))));
             opened += used;
             match step {
                 Step::Model(model) => return Search::Model(model),
@@ -629,9 +821,11 @@ pub fn search(signature: &Signature, clauses: &[FlatClause], options: &Options) 
                         open.state = None;
                     }
                 }
+                crate::cli_io::count(held(&pending).saturating_add(needed));
             }
             let budget = pending[index].budget;
             let (step, used) = attempt(&mut pending[index], signature, clauses, options, budget);
+            crate::cli_io::count(held(&pending));
             revisit_conflicts += used;
             match step {
                 Step::Model(model) => return Search::Model(model),
@@ -649,6 +843,167 @@ pub fn search(signature: &Signature, clauses: &[FlatClause], options: &Options) 
                     };
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cardinality_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(10)
+    }
+
+    #[test]
+    fn sequential_counter_matches_cardinality_for_every_small_assignment() {
+        for size in 2..=8u32 {
+            for assignment in 0..(1u32 << size) {
+                let mut solver = Solver::new((2 * size + 4) as usize);
+                let base = 3u64;
+                sequential_at_most_one(&mut solver, base, base + u64::from(size), size);
+                for value in 0..size {
+                    let variable = base as u32 + value;
+                    solver.add_clause(&[if assignment & (1 << value) != 0 {
+                        sat::positive(variable)
+                    } else {
+                        sat::negative(variable)
+                    }]);
+                }
+                assert_eq!(
+                    solver.solve(deadline()),
+                    if assignment.count_ones() <= 1 {
+                        Outcome::Satisfiable
+                    } else {
+                        Outcome::Unsatisfiable
+                    },
+                    "size={size}, assignment={assignment}"
+                );
+            }
+        }
+    }
+
+    fn signature() -> Signature {
+        Signature {
+            functions: vec![1, 3],
+            predicates: vec![1, 2],
+            active_functions: vec![true, false],
+            active_predicates: vec![true, false],
+            value_sorts: vec![],
+        }
+    }
+
+    #[test]
+    fn large_domain_auxiliaries_do_not_change_extracted_tables() {
+        let signature = signature();
+        let size = 16;
+        let layout = Layout::new(size, &signature).unwrap();
+        let mut solver = Solver::new(layout.variables as usize);
+        let clauses = [
+            FlatClause {
+                variables: 1,
+                literals: vec![Flat::Function {
+                    positive: true,
+                    symbol: 0,
+                    arguments: vec![0],
+                    value: 0,
+                }],
+            },
+            FlatClause {
+                variables: 1,
+                literals: vec![Flat::Predicate {
+                    positive: true,
+                    symbol: 0,
+                    arguments: vec![0],
+                }],
+            },
+        ];
+        ground(&layout, &signature, &clauses, &mut solver, deadline()).unwrap();
+        assert_eq!(solver.solve(deadline()), Outcome::Satisfiable);
+        let model = extract(&layout, &signature, &solver);
+        assert_eq!(model.functions, vec![(0..size).collect(), vec![]]);
+        assert_eq!(model.predicates, vec![vec![true; size as usize], vec![]]);
+        assert_eq!(model.size, size);
+    }
+
+    #[test]
+    fn large_function_cell_rejects_zero_or_two_values() {
+        let signature = signature();
+        let layout = Layout::new(16, &signature).unwrap();
+        for two in [false, true] {
+            let mut solver = Solver::new(layout.variables as usize);
+            ground(&layout, &signature, &[], &mut solver, deadline()).unwrap();
+            if two {
+                solver.add_clause(&[sat::positive(0)]);
+                solver.add_clause(&[sat::positive(15)]);
+            } else {
+                for value in 0..16 {
+                    solver.add_clause(&[sat::negative(value)]);
+                }
+            }
+            assert_eq!(solver.solve(deadline()), Outcome::Unsatisfiable);
+        }
+    }
+
+    #[test]
+    fn large_cell_encoding_reduces_stored_literals_and_solver_memory() {
+        let size = 32u32;
+        let mut pairwise = Solver::new(size as usize);
+        let mut sequential = Solver::new((2 * size - 1) as usize);
+        let at_least: Vec<_> = (0..size).map(sat::positive).collect();
+        pairwise.add_clause(&at_least);
+        sequential.add_clause(&at_least);
+        for first in 0..size {
+            for second in first + 1..size {
+                pairwise.add_clause(&[sat::negative(first), sat::negative(second)]);
+            }
+        }
+        sequential_at_most_one(&mut sequential, 0, u64::from(size), size);
+        assert!(sequential.stored_literals() < pairwise.stored_literals());
+        assert!(sequential.memory_bytes() < pairwise.memory_bytes());
+    }
+
+    #[test]
+    fn planning_accounts_for_allocations_even_without_ground_literals() {
+        let signature = Signature {
+            functions: vec![],
+            predicates: vec![2],
+            active_functions: vec![],
+            active_predicates: vec![true],
+            value_sorts: vec![],
+        };
+        for size in [15, 16, 32] {
+            let layout = Layout::new(size, &signature).unwrap();
+            let solver = Solver::new(layout.variables as usize);
+            assert!(planned(size, &signature, &[]) >= solver.memory_bytes());
+        }
+        assert_eq!(planned(u32::MAX, &signature, &[]), u64::MAX);
+    }
+
+    #[test]
+    fn preparation_refuses_variable_storage_above_memory_budget() {
+        let predicates_only = Signature {
+            functions: vec![],
+            predicates: vec![2],
+            active_functions: vec![],
+            active_predicates: vec![true],
+            value_sorts: vec![],
+        };
+        let options = Options {
+            initial_conflicts: 100,
+            trace: false,
+            from: 16,
+            to: 16,
+            deadline: deadline(),
+            literal_budget: usize::MAX,
+            memory_bytes: 16 * 1024,
+        };
+        for signature in [predicates_only, signature()] {
+            assert!(matches!(
+                prepare(16, &signature, &[], &options),
+                Err("instance size")
+            ));
         }
     }
 }

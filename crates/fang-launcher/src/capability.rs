@@ -7,10 +7,12 @@
 //! producer and checker for inputs with roles other than axiom; `tstp` pins the single-file exporter and,
 //! when installed, the bundle exporter (`bundle_exporter`), the conjecture exporter (`goal_exporter`) and a
 //! conjecture exporter with an inputs mode (`inputs_exporter`), for a signed single file with no conjecture to
-//! prove;
+//! prove. `cited_exporter` pins a build with both cited bundle modes, for goals and input refutations;
 //! `model` pins the model producer, the model checker and, when installed, the model exporter; `kernel` pins
-//! kernel mode. `cnf` and `ground_fof` pin the older profiles' own configuration files, whose schemas belong
-//! to those profiles. Every record pins a file's SHA-256; a binary's record also pins its chunked SHA-256
+//! kernel mode. The optional `epr` section, present only when installed, pins the EPR producer and the EPR
+//! checker of the EPR step and, when installed, its TSTP exporter (`exporter`). `cnf` and `ground_fof` pin the
+//! older profiles' own configuration files, whose schemas belong to those profiles. Every record pins a file's
+//! SHA-256; a binary's record also pins its chunked SHA-256
 //! (`chunked_sha256`, in fang-hash's tagged text form), which each run verifies. Verification is split by when
 //! it runs; `PER_RUN` says how and is written into every capability.
 
@@ -22,11 +24,51 @@ use fang_supervisor::Fault;
 pub const SCHEMA: &str = "fang-v8-capability-v8";
 pub const LANGUAGE: &str = "expanded-fof-equality-skolem-distributive-v1";
 pub const MAX_BYTES: u64 = 1 << 20;
-/// The final limits record's certificateLimit; the refutation checkers read a certificate up to it.
-pub const MAX_CERTIFICATE_BYTES: u64 = 5_081_233;
+/// The final limits record's certificateLimit; the refutation checkers read a certificate up to it. It is the
+/// producers' own bound (`fang_saturation::final_limits`, tested against `NativeLimits.lean`), so a certificate the
+/// producer writes is never cut off here.
+pub const MAX_CERTIFICATE_BYTES: u64 = fang_saturation::final_limits::CERTIFICATE_BYTES as u64;
 /// The model checker reads a model certificate up to the byte limit.
 pub const MAX_MODEL_BYTES: u64 = MAX_BYTES;
 pub const DEFAULT_CHECK: &str = "compiled";
+/// Optional protected EPR kernel installation. File records and executable records stay distinct.
+pub const EPR_KERNEL_FIELDS: [&str; 8] = [
+    "producer",
+    "generator",
+    "wrapper",
+    "inventory",
+    "policy",
+    "verifier",
+    "lean",
+    "leanchecker",
+];
+
+pub fn check_epr_kernel_section(section: &Object) -> Result<(), String> {
+    let mut expected = EPR_KERNEL_FIELDS.to_vec();
+    expected.sort_unstable();
+    if keys(section) != expected {
+        return Err("Unexpected epr_kernel capability fields".into());
+    }
+    for (key, value) in section.iter() {
+        let executable = matches!(
+            key,
+            "producer" | "generator" | "wrapper" | "lean" | "leanchecker"
+        );
+        if !is_record(Some(value), executable) {
+            return Err(format!("Unexpected epr_kernel {key} pin"));
+        }
+    }
+    Ok(())
+}
+/// Optional version-9 checkers and exporters, installed as one pinned set.
+pub const SPLIT_FIELDS: [&str; 6] = [
+    "checker",
+    "bundle_checker",
+    "signed_checker",
+    "exporter",
+    "bundle_exporter",
+    "goal_exporter",
+];
 /// Limits that --check kernel needs: (option, minimum).
 pub const KERNEL_MINIMUMS: [(&str, u64); 3] = [
     ("--wall-seconds", 600),
@@ -58,29 +100,65 @@ const REQUIRED: [&str; 18] = [
 ];
 const KERNEL_FIELDS: [&str; 4] = ["entry", "installation", "output_root", "witness"];
 
+/// The `first_call` value of an installation whose signed producers take the first call: listing, EPR classification
+/// and the first search in one process (`v8::first`). Installations without the field run the listing and the
+/// classification as stages of their own.
+pub const FIRST_CALL: &str = "signed-listing-classification-v1";
+
 /// The per-run verification policy, written into every capability as `per_run_verification`.
 pub const PER_RUN: [(&str, &str); 5] = [
     (
         "after_execution",
-        "Before a positive status, each file hashed before execution must keep its device, inode, size, mtime_ns \
+        "Before a positive status, each file verified before execution must keep its device, inode, size, mtime_ns \
       and ctime_ns. ctime cannot be set by a user, so an in-place rewrite that restores mtime is still seen.",
     ),
     (
         "before_execution",
-        "SHA-256 of the launcher at start. Once the input is routed, the binaries the route may run are hashed \
-      in background threads, each as the chunked SHA-256 its record pins (4 MiB chunks hashed in parallel), and \
-      each must match before its first execution. Single file: engine and checker, plus the exporter when TSTP \
-      is requested; with --check kernel, engine, witness, kernel entry and its installation record instead of \
-      the checker. Bundle: bundle producer and checker, plus the bundle exporter when TSTP is requested. \
-      Signed: signed producer and checker, plus the conjecture exporters when TSTP is requested. With --check \
-      none, the producer of the path and, on the signed path, the checker that lists the conjectures. In \
-      compiled mode, when the installation has them, the finite model producer and the model checker, plus the \
-      model exporter when TSTP is requested.",
+        "A pinned file is verified by its identity alone when the installation's identity record \
+      (v8-identity-record.json beside the capability) holds an entry for its path with the digests of its pin and \
+      its current device, inode, size, mtime_ns and ctime_ns, and the run's mode admits the entry: with --check \
+      none (--casc) always; in the default and kernel modes only when the file system of the file's device, read \
+      from /proc/self/mountinfo, is ext4, xfs, btrfs or tmpfs, whose ctime the kernel maintains itself, and the \
+      entry was hashed less than 24 hours before and not more than a minute after the run's clock. Where the \
+      record cannot be owner-only (a DrvFs mount without metadata shows every file writable by all), it is never \
+      read, so every run hashes there, --casc included. The record is written at install time and by fang \
+      --self-check, which hash every pinned file, and a run that hashes a file adds or renews its entry, for \
+      files whose ctime is at least two seconds older than the start of their hash. Every other file is hashed \
+      as follows. SHA-256 of the launcher at start. Once the input is routed, the binaries the route's refutation \
+      passes may run are hashed in the background, one file after another in the order they first run, each as the \
+      chunked SHA-256 its record pins (1 MiB chunks hashed in parallel), and each must match before its first \
+      execution; a file needed before its turn starts at once. Single file: engine and checker, plus the \
+      exporter when TSTP is requested; with --check kernel, engine, witness, kernel entry and its installation \
+      record instead of the checker. Bundle: bundle producer and checker, plus the bundle exporter when TSTP is \
+      requested. Signed: signed checker, which lists the conjectures, and producer, plus the conjecture \
+      exporters when TSTP is requested. With --check none, the producer of the path and, on the signed path, \
+      the Rust producer that lists the conjectures. In compiled mode the checkers of the later steps the run may \
+      execute (the EPR checker when the EPR step applies, the model checker, the infinite-model checker, the \
+      unit-equality completion checker, and the route checker's version-9 variant when the schedule may \
+      produce version 9) are hashed in a second background line with two threads once refutation pass 1 has \
+      ended without an answer and a model or completion step follows, in the order the run may first need \
+      them; one the run needs earlier, or waits for, is hashed with the full thread count. With two or more \
+      search workers and model stages, the infinite-model producer and the finite model producer are hashed in \
+      the first line right after the route's search producer, since the model lane starts them beside \
+      refutation pass 2; otherwise the finite model producer is hashed when the model step first runs it. When \
+      TSTP is requested, the model exporter is hashed when the model step first runs it. Each is hashed before \
+      its first execution. In compiled mode with status output, or with TSTP output when the EPR exporter is \
+      installed, and with --check none, when the installation has the EPR step, the EPR producer is hashed \
+      from the start of the run beside the launcher, since the step runs it before the refutation passes, and \
+      the EPR exporter is hashed when the step first runs it. With --check none the signed producer, which \
+      lists the conjectures on the signed path, is hashed from the start of the run too, since most inputs \
+      take that path and run it first. When the capability has first_call, the signed path runs its task \
+      producer first in both modes (the first producer call lists the goals with --check none, classifies the \
+      tasks for the EPR step and runs refutation pass 1 on the first task), so the single-file and cited \
+      signed producers are hashed from the start of the run in place of the lister, and the EPR producer comes \
+      right after the route's task producer. When the capability has casc_in_process and the run has --check \
+      none, the producers run as threads of the launcher's own process: their code is the launcher's, so only \
+      the launcher is verified and no producer binary is hashed or executed.",
     ),
     (
         "full",
         "Install time and fang --self-check hash the launcher, every pinned file and the older profiles' pinned \
-      configuration files, and check both digests of every binary.",
+      configuration files, check both digests of every binary, and rewrite the identity record.",
     ),
     (
         "not_per_run",
@@ -90,8 +168,11 @@ pub const PER_RUN: [(&str, &str); 5] = [
     (
         "why",
         "Hashes detect artifact changes; they do not prove correct execution, and artifact identity is trusted \
-      (docs/DESIGN.md). The route's binaries are hashed at launch, each before it first runs, so every executed \
-      byte is checked while the hashing overlaps the run.",
+      (docs/DESIGN.md). Each binary is hashed before it first runs, the refutation binaries from launch in the \
+      order they run and the model binaries when the model step starts, so every executed byte is checked while \
+      the hashing overlaps the run. A file keeps its recorded identity only if it was not written, renamed, \
+      linked or changed in mode since its hash, since a user cannot set ctime, so the identity record stands for \
+      the hash.",
     ),
 ];
 
@@ -134,6 +215,11 @@ impl Capability {
     /// The JSON value, for the run record.
     pub fn value(&self) -> &Object {
         &self.value
+    }
+
+    /// Whether the signed producers take the first call (`first_call`, see `v8::first`).
+    pub fn first_call(&self) -> bool {
+        self.value.get("first_call").and_then(Value::as_str) == Some(FIRST_CALL)
     }
 
     pub fn section(&self, name: &str) -> Option<&Object> {
@@ -185,9 +271,15 @@ impl Capability {
                     "bundle_exporter",
                     "goal_exporter",
                     "inputs_exporter",
+                    "cited_exporter",
                 ][..],
             ),
             ("model", &["producer", "checker", "exporter"][..]),
+            ("epr", &["producer", "checker", "exporter"][..]),
+            ("infinite_model", &["producer", "checker"][..]),
+            ("ueq_completion", &["producer", "checker"][..]),
+            ("epr_kernel", &EPR_KERNEL_FIELDS[..]),
+            ("split", &SPLIT_FIELDS[..]),
             (
                 "kernel",
                 &["witness", "entry", "installation", "producer"][..],
@@ -322,6 +414,35 @@ pub fn check_fields(object: &Object) -> Result<(), String> {
         }
         required.push("engine_preparation");
     }
+    if let Some(inproc) = object.get("casc_in_process") {
+        if inproc.as_str() != Some(crate::v8::inproc::CASC_IN_PROCESS) {
+            return Err("Unexpected in-process contract".to_string());
+        }
+        required.push("casc_in_process");
+    }
+    if let Some(first) = object.get("first_call") {
+        if first.as_str() != Some(FIRST_CALL) {
+            return Err("Unexpected first-call contract".to_string());
+        }
+        required.push("first_call");
+    }
+    // The EPR section is optional: an installation without the EPR producer and checker writes none. A capability
+    // written by an earlier installer is still refused when its per-run verification text differs.
+    if object.contains_key("epr") {
+        required.push("epr");
+    }
+    if object.contains_key("infinite_model") {
+        required.push("infinite_model");
+    }
+    if object.contains_key("ueq_completion") {
+        required.push("ueq_completion");
+    }
+    if object.contains_key("epr_kernel") {
+        required.push("epr_kernel");
+    }
+    if object.contains_key("split") {
+        required.push("split");
+    }
     required.sort_unstable();
     if keys(object) != required {
         return Err("Unexpected version-8 capability fields".to_string());
@@ -413,9 +534,46 @@ pub fn check_fields(object: &Object) -> Result<(), String> {
             "model",
         )?;
     }
+    if object.contains_key("epr")
+        && let Some(epr) = section("epr")?
+    {
+        exact(
+            epr,
+            &[
+                &["producer", "checker"],
+                &["producer", "checker", "exporter"],
+            ],
+            "epr",
+        )?;
+    }
+    if object.contains_key("infinite_model")
+        && let Some(infinite) = section("infinite_model")?
+    {
+        exact(infinite, &[&["producer", "checker"]], "infinite_model")?;
+    }
+    if object.contains_key("ueq_completion")
+        && let Some(ueq) = section("ueq_completion")?
+    {
+        exact(ueq, &[&["producer", "checker"]], "ueq_completion")?;
+    }
+    if object.contains_key("epr_kernel")
+        && let Some(kernel) = section("epr_kernel")?
+    {
+        check_epr_kernel_section(kernel)?;
+    }
+    if object.contains_key("split")
+        && let Some(split) = section("split")?
+    {
+        exact(split, &[&SPLIT_FIELDS], "split")?;
+    }
     if let Some(tstp) = section("tstp")? {
         // The single-file exporter, and any of the others.
-        let optional = ["bundle_exporter", "goal_exporter", "inputs_exporter"];
+        let optional = [
+            "bundle_exporter",
+            "goal_exporter",
+            "inputs_exporter",
+            "cited_exporter",
+        ];
         let present = keys(tstp);
         if !present.contains(&"exporter")
             || present
@@ -504,5 +662,41 @@ mod tests {
         fields.sort_unstable();
         fields.dedup();
         assert_eq!(fields.len(), REQUIRED.len());
+    }
+
+    #[test]
+    fn epr_kernel_requires_all_pins_with_correct_record_kinds() {
+        let mut section = Object::new();
+        for field in EPR_KERNEL_FIELDS {
+            let mut pin = Object::new();
+            pin.set("path", format!("/opt/fang/{field}"));
+            pin.set("sha256", "ab".repeat(32));
+            if matches!(
+                field,
+                "producer" | "generator" | "wrapper" | "lean" | "leanchecker"
+            ) {
+                pin.set(
+                    "chunked_sha256",
+                    format!("{CHUNKED_TAG}{}", "cd".repeat(32)),
+                );
+            }
+            section.set(field, Value::Object(pin));
+        }
+        assert!(check_epr_kernel_section(&section).is_ok());
+        for field in EPR_KERNEL_FIELDS {
+            let mut missing = section.clone();
+            missing.remove(field);
+            assert!(check_epr_kernel_section(&missing).is_err(), "{field}");
+        }
+        let mut bad = section.clone();
+        bad.get_mut("inventory")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .set(
+                "chunked_sha256",
+                format!("{CHUNKED_TAG}{}", "cd".repeat(32)),
+            );
+        assert!(check_epr_kernel_section(&bad).is_err());
     }
 }

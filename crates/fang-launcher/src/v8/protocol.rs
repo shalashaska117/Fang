@@ -15,6 +15,25 @@ pub const ACCEPTED: &[u8] =
 pub const CANDIDATE: &[u8] = b"candidate-certificate: unchecked original input\n";
 pub const HEADER: &[u8] =
     b"(fang-proof 8\n  (preprocessing expanded-fof-equality-skolem-distributive-v1)\n";
+pub const SPLIT_HEADER: &[u8] =
+    b"(fang-proof 9\n  (preprocessing expanded-fof-equality-skolem-distributive-v1)\n";
+pub const SPLIT_CANDIDATE: &[u8] = b"split-candidate: unchecked version-9 splitting certificate\n";
+
+pub fn candidate_contract(code: i64, version: Option<u64>, stderr: &[u8], legacy: &[u8]) -> bool {
+    matches!(version, Some(8)) && code == 0 && stderr == legacy
+        || matches!(version, Some(9)) && code == 6 && stderr == SPLIT_CANDIDATE
+}
+
+/// Recognize a canonical producer envelope. This never establishes proof validity.
+pub fn certificate_version(bytes: &[u8]) -> Option<u64> {
+    if bytes.starts_with(HEADER) {
+        Some(8)
+    } else if bytes.starts_with(SPLIT_HEADER) {
+        Some(9)
+    } else {
+        None
+    }
+}
 pub const TEXT: &str = r#""(?:[^"\\\r\n]|\\.)*""#;
 pub const RESOURCE: &str = r#"Resource\("[^"\\\r\n]+"\)"#;
 const CORE_CAP: &str = "(FormulaDepth|FormulaNodes|TermDepth|InputTermNodes|Clauses|LiteralsPerClause|Literals|StoredNodes|\
@@ -64,6 +83,7 @@ pub fn adapter_resources() -> Vec<String> {
 
 struct Compiled {
     unknown: Pattern,
+    saturation: Pattern,
     input: Pattern,
     adapter: Vec<Pattern>,
     serialization: Pattern,
@@ -79,6 +99,7 @@ fn compiled() -> &'static Compiled {
     static COMPILED: OnceLock<Compiled> = OnceLock::new();
     COMPILED.get_or_init(|| Compiled {
         unknown: Pattern::of(r"unknown: processed=[0-9]+ attempted=[0-9]+\n"),
+        saturation: Pattern::of(r"saturation: complete given=[0-9]+ active=[0-9]+\n"),
         input: Pattern::of(&format!(r"adapter: Input\({}\)\n", input_pattern())),
         adapter: adapter_resources().iter().map(|pattern| Pattern::of(&format!(r"adapter: {pattern}\n"))).collect(),
         serialization: Pattern::of(&format!(r"serialization: {RESOURCE}\n")),
@@ -124,6 +145,16 @@ fn compiled() -> &'static Compiled {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContractError(pub String);
 
+/// Exit status of a producer's saturation claim.
+pub const SATURATION_EXIT: i64 = 8;
+
+/// Whether the producer claims saturation: exit 8, nothing on standard output and the single line
+/// `saturation: complete given=N active=M`. The prepared clauses saturated under a complete configuration; the claim
+/// is unchecked and never a checked result.
+pub fn saturation_claim(code: i64, stdout: &[u8], stderr: &[u8]) -> bool {
+    code == SATURATION_EXIT && stdout.is_empty() && compiled().saturation.is_full(stderr)
+}
+
 /// The exit code of a stage record that completed (exit 0) or exited with a code; anything else, such as a
 /// signal, breaks the contract.
 pub fn normal(record: &fang_json::Object) -> Result<i64, ContractError> {
@@ -166,7 +197,7 @@ pub fn engine_outcome(
 ) -> Result<(String, String), ContractError> {
     let code = normal(record)?;
     let patterns = compiled();
-    if code == 0 && stdout.starts_with(HEADER) && stderr == CANDIDATE {
+    if candidate_contract(code, certificate_version(stdout), stderr, CANDIDATE) {
         return Ok((
             "candidate".to_string(),
             "Original-byte checking is required".to_string(),
@@ -181,6 +212,12 @@ pub fn engine_outcome(
         return Ok((
             "GaveUp".to_string(),
             "Search stopped without a certified result".to_string(),
+        ));
+    }
+    if saturation_claim(code, stdout, stderr) {
+        return Ok((
+            "saturated".to_string(),
+            "The search saturated under a complete configuration".to_string(),
         ));
     }
     if code == 3 {
@@ -246,7 +283,16 @@ pub fn checker_outcome(
             "Rejected or malformed checker result emitted acceptance output".to_string(),
         ));
     }
-    if code == 1 && patterns.logical.is_full(stderr) {
+    let split_rejection = matches!(
+        stderr,
+        b"logical-rejection: definitions\n"
+            | b"logical-rejection: component\n"
+            | b"logical-rejection: split\n"
+    ) || stderr
+        .strip_prefix(b"logical-rejection: undefined-name:")
+        .and_then(|tail| tail.strip_suffix(b"\n"))
+        .is_some_and(|digits| !digits.is_empty() && digits.iter().all(u8::is_ascii_digit));
+    if code == 1 && (patterns.logical.is_full(stderr) || split_rejection) {
         return Ok("logical-rejection");
     }
     if code == 6 && stderr == b"signature-rejection\n" {
@@ -323,6 +369,24 @@ mod tests {
 
     const SOURCE: &[u8] = b"cnf(a,axiom,($false)).";
 
+    #[test]
+    fn split_candidate_requires_its_version_exit_and_notice_together() {
+        for version in [None, Some(8), Some(9), Some(10)] {
+            for code in [0, 2, 6] {
+                for notice in [CANDIDATE, SPLIT_CANDIDATE, b"".as_slice()] {
+                    let expected = version == Some(8) && code == 0 && notice == CANDIDATE
+                        || version == Some(9) && code == 6 && notice == SPLIT_CANDIDATE;
+                    assert_eq!(
+                        candidate_contract(code, version, notice, CANDIDATE),
+                        expected
+                    );
+                }
+            }
+        }
+        assert_eq!(certificate_version(SPLIT_HEADER), Some(9));
+        assert_eq!(certificate_version(b"(fang-proof 9\n"), None);
+    }
+
     fn exited(code: i64) -> Object {
         let mut record = Object::new();
         record.set("exit_code", Value::from(code));
@@ -339,6 +403,35 @@ mod tests {
 
     fn certificate() -> Vec<u8> {
         [HEADER, b"  (input 0 0)\n  (final 0)\n)\n"].concat()
+    }
+
+    #[test]
+    fn a_saturation_claim_needs_exit_8_an_empty_output_and_the_exact_line() {
+        let line = b"saturation: complete given=12 active=7
+";
+        let (status, _) = engine_outcome(&exited(8), b"", line, SOURCE).unwrap();
+        assert_eq!(status, "saturated");
+        assert!(saturation_claim(8, b"", line));
+        for (code, out, err) in [
+            (2, &b""[..], &line[..]),
+            (8, &b"x"[..], &line[..]),
+            (
+                8,
+                &b""[..],
+                &b"saturation: complete given=12
+"[..],
+            ),
+            (
+                8,
+                &b""[..],
+                &b"saturation: complete given=1 active=1
+extra
+"[..],
+            ),
+        ] {
+            assert!(!saturation_claim(code, out, err));
+        }
+        assert!(engine_outcome(&exited(8), b"x", line, SOURCE).is_err());
     }
 
     #[test]

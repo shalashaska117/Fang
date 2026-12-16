@@ -3,6 +3,7 @@
 import NamedSignedModelsDepth
 import NamedGoalDocument
 import NamedDocument
+import FangFastWellFormed
 
 namespace Fang.TptpCandidate.GoalDocument.NamedDepth
 open Fang.TptpCandidate.FullFof Fang.TptpCandidate.Roles.Numeric Fang.TptpCandidate.Roles.Signed
@@ -16,6 +17,16 @@ abbrev GoalBuildError := Named.GoalBuildError
 def GoalWellFormed (replay : Roles.Signed.SignedPrepared) (certificate : Fang.Equality.Ordered.Certificate) : Bool :=
   replay.problem.all (Fang.EqualityCertificateInput.clauseWellFormed replay.functionArities replay.predicateArities) &&
     Fang.EqualityOrderedCertificateInput.certificateWellFormed replay.functionArities replay.predicateArities certificate
+
+/-- `GoalWellFormed` with the problem checked by `FangFastWellFormed.problemWellFormed`. -/
+def GoalWellFormedFast (replay : Roles.Signed.SignedPrepared) (certificate : Fang.Equality.Ordered.Certificate) : Bool :=
+  FangFastWellFormed.problemWellFormed replay.functionArities replay.predicateArities replay.problem &&
+    Fang.EqualityOrderedCertificateInput.certificateWellFormed replay.functionArities replay.predicateArities certificate
+
+/-- Compiled code calls `GoalWellFormedFast` for `GoalWellFormed`: equal on every argument. -/
+@[csimp] theorem GoalWellFormed_eq_fast : @GoalWellFormed = @GoalWellFormedFast := by
+  funext replay certificate
+  simp only [GoalWellFormed, GoalWellFormedFast, FangFastWellFormed.problemWellFormed_eq]
 
 /-- The signed prepare for goal `index`, then the envelope decoder, signature
     gate and ordered step checker of `DepthNamed.acceptsGoalNamed`, keeping the checked clauses. -/
@@ -258,6 +269,26 @@ def goalDocumentOf (output : GoalOutput) (values : List Roles.Bytes.Entry) (file
     let rowTexts ← Rows.render names groupLabel labels (Expanded.rows (expandedOutput output))
     Expanded.capText (String.join (rows.map (· ++ "\n")) ++ negated ++ "\n" ++ group ++ String.join rowTexts)
   else .error "export-error: document names are not distinct"
+
+/-- `goalDocumentOf` with the distinct-names test made by `FangFastNodup.nodupNames`. -/
+def goalDocumentOfFast (output : GoalOutput) (values : List Roles.Bytes.Entry) (file : String)
+    (functions : Body.Names) (negatedLabel groupLabel : String) (labels : List String) :
+    Except String String := do
+  let names ← NamedExport.attach (expandedOutput output) functions
+  if FangFastNodup.nodupNames
+      (GoalRows.goalNames (values.map (fun entry => entry.original.name)) negatedLabel groupLabel labels) then
+    let rows ← values.mapM (GoalRows.entryRow file)
+    let negated ← GoalRows.negatedRow negatedLabel output.prepared.goal.metadata output.prepared.goal.original
+    let parents ← (groupParents values negatedLabel).mapM Expanded.parentText
+    let group ← Expanded.sapRow names output.prepared.replay.problem groupLabel parents
+    let rowTexts ← Rows.render names groupLabel labels (Expanded.rows (expandedOutput output))
+    Expanded.capText (String.join (rows.map (· ++ "\n")) ++ negated ++ "\n" ++ group ++ String.join rowTexts)
+  else .error "export-error: document names are not distinct"
+
+/-- Compiled code calls `goalDocumentOfFast` for `goalDocumentOf`: equal on every argument. -/
+@[csimp] theorem goalDocumentOf_eq_fast : @goalDocumentOf = @goalDocumentOfFast := by
+  funext output values file functions negatedLabel groupLabel labels
+  simp only [goalDocumentOf, goalDocumentOfFast, FangFastNodup.ite_nodupNames]
 
 def goalDocument (limit maxDepth : Nat) (bytes : List UInt8) (maximumBytes index : Nat) (proof : String)
     (limits : FangOriginalReplay.Limits) (threshold maximumPredicates maximumLiterals : Aeneas.Std.Usize) (file : String)

@@ -1,0 +1,26 @@
+[package]
+name = "fang-epr-producer"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+license = "BSD-3-Clause"
+description = "The EPR producer over sealed original bundles: classification, then a candidate proof or model. It prints candidates only; the Lean checkers decide."
+
+[[bin]]
+name = "fang-epr-producer"
+path = "src/main.rs"
+
+[dependencies]
+epr = { package = "fang-epr-core", path = "../epr-core" }
+signed = { package = "fang-epr-signed", path = "../epr-signed" }
+fang = { path = "../.." }
+fang-equality-inference-core = { path = "../equality-inference-core" }
+fang-models = { path = "../fang-models" }
+fang-tptp-signed-bundle = { path = "../tptp-signed-bundle" }
+fang-tptp-signed-roles = { path = "../tptp-signed-roles" }
+fang-tptp-full-frontend-candidate = { package = "fang-tptp-roles", path = "../tptp-roles" }
+fang-tptp-coverage-candidate = { path = "../tptp-coverage" }
+
+[lints.rust]
+unsafe_code = "forbid"

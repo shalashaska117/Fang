@@ -13,12 +13,15 @@
 
 pub mod guard;
 mod io;
+mod lane;
 mod limits;
 mod procfs;
 mod run;
 mod status;
+pub mod trace;
 
 pub use io::{Fault, Snapshot, fresh_token, make_temp_dir, read_regular, strict_json, write_json};
+pub use lane::{LANE_STOP, Lane, LaneStage};
 pub use limits::Limits;
 pub use procfs::{InheritedDescriptor, Times, inherited_descriptors, process_times};
 pub use run::{

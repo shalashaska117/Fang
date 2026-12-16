@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Pietro Pellegrino. BSD 3-Clause license.
-# Final v3 checker project; sources and audits are pinned by lean-sources.json.
+# V4 checker project; sources and audits are pinned by lean-sources.json.
 name = "fang_v8"
 version = "0.1.0"
 defaultTargets = ["fang-expanded-native-named"]
@@ -13,6 +13,8 @@ subDir = "backends/lean"
 [[lean_lib]]
 name = "FangV8"
 roots = [
+    "EprCheckEntry",
+    "EprCheckMain",
     "ExpandedLimitedNativeMain",
     "SignedBundleNativeMainLimit",
     "BundleSourceRow",
@@ -122,8 +124,113 @@ roots = [
     "NamedInputsDocument",
     "SymbolControls",
     "ModelAudit",
+    "CitedDocumentAudit",
+    "CitedDocumentControls",
+    "LegacyCompatibility",
+    "FactoringOutputControls",
+    "FactoringControls",
+    "SplitAuditsV4",
+    "SplitAuditsV5",
+    "SplitAudits",
+    "SplitAuditsDocument",
+    "SplitRouteDocument",
+    "SplitSingleDocument",
+    "ModelFastAudit",
+    "ModelExportPathsAudit",
+    "ModelExportAcceptedAudit",
+    "ModelJoinAudit",
+    "ModelDepthAudit",
+    "ModelNativeMain",
+    "ModelExportNativeMain",
+    "AssumptionCompatibility",
+    "AssumptionControls",
+    "SignedBundleNativeV6Main",
+    "InfiniteControls",
+    "UeqControls",
+    "ModelExportPredicateTableControls",
+    "ModelDepthExportAudit",
+    "ModelDepthExportControls",
+    "ModelWitnessControls",
 ]
 globs = [
+    "AssumptionRoleFrame",
+    "AssumptionSignedCore",
+    "AssumptionCompatibility",
+    "AssumptionControls",
+    "SignedBundleNativeV6Main",
+    "ModelFastEval",
+    "ModelCompact",
+    "ModelCopy",
+    "ModelMore",
+    "ModelFastEntries",
+    "ModelExportCompact",
+    "ModelFastAudit",
+    "ModelExportPaths",
+    "ModelExportPathsAudit",
+    "Sha256",
+    "ModelExportAccepted",
+    "ModelExportAcceptedPaths",
+    "ModelExportAcceptedAudit",
+    "ModelJoin",
+    "ModelJoinTables",
+    "ModelJoinEntries",
+    "ModelJoinExport",
+    "ModelJoinAudit",
+    "ModelDepthEntries",
+    "ModelDepthAudit",
+    "ModelNativeMain",
+    "ModelExportNativeMain",
+    "SplitDefinitionModel",
+    "SplitDocumentExtend",
+    "SplitDocumentGroup",
+    "SplitDocumentSpec",
+    "SplitWidth",
+    "SplitStepCited",
+    "SplitBundleRows",
+    "SplitAuditsV4",
+    "SplitAuditsV5",
+    "SplitAccept",
+    "SplitAudits",
+    "SplitAuditsDocument",
+    "SplitCertificateInput",
+    "SplitCitedDocument",
+    "SplitDocumentNativeMain",
+    "SplitDocumentRows",
+    "SplitRouteDocument",
+    "SplitRoutes",
+    "SplitSignedNativeMain",
+    "SplitSingleDocument",
+    "SplitTrace",
+    "EprBundle",
+    "EprBundleGoalDocument",
+    "EprBundleGoalSemantics",
+    "EprBundleInputsDocument",
+    "EprBundleInputsTrace",
+    "EprBundleLabelBridge",
+    "EprBundleLabelledGoalDocument",
+    "EprBundleLabelledGoalSemantics",
+    "EprBundleLabelledInputsDocument",
+    "EprBundleLabelledSources",
+    "EprBundleModels",
+    "EprBundleTrace",
+    "EprBundleTyped",
+    "EprCertificate",
+    "EprCheckEntry",
+    "EprCheckMain",
+    "EprTheory",
+    "FactoringControls",
+    "FactoringOutputControls",
+    "LegacyCompatibility",
+    "CitedDocumentAudit",
+    "CitedDocumentControls",
+    "CitedDocumentNativeCore",
+    "CitedGoalDocument",
+    "CitedGoalSemantics",
+    "CitedInputsDocument",
+    "CitedInputsTrace",
+    "CitedModels",
+    "CitedSourceRows",
+    "NamedCitedDocumentTrace",
     "Absorb",
     "Arithmetic",
     "ArityProblem",
@@ -336,7 +443,11 @@ globs = [
     "Fang.SourceLexing",
     "Fang.SourceSemantics",
     "FangDiscriminant",
+    "FangFastEncoding",
+    "FangFastNodup",
+    "FangFastSlice",
     "FangFastVec",
+    "FangFastWellFormed",
     "Fof",
     "FOFCNFEncoding",
     "FOFCNFGrammar",
@@ -375,6 +486,11 @@ globs = [
     "GoalRowsControls",
     "GroundFormula",
     "Groundness",
+    "InfiniteCertificate",
+    "InfiniteControls",
+    "InfiniteEntries",
+    "InfiniteFormula",
+    "InfiniteModel",
     "InputScope",
     "InputTransport",
     "Introduce",
@@ -596,9 +712,27 @@ globs = [
     "TransformScope",
     "TransformUniversal",
     "TupleWitness",
+    "UeqCheck",
+    "UeqControls",
+    "UeqCritical",
+    "UeqEntries",
+    "UeqKbo",
+    "UeqModel",
+    "UeqNativeMain",
+    "UeqRewrite",
+    "UeqTerm",
+    "UeqUnify",
     "UniversalPrefix",
     "UniversalStack",
     "ValidationDeclarations",
+    "EprRowTyped",
+    "EprRowResources",
+    "EprRowDocuments",
+    "ModelDepthExport",
+    "ModelDepthExportAudit",
+    "ModelDepthExportControls",
+    "ModelWitness",
+    "ModelWitnessControls",
 ]
 
 [[lean_exe]]
@@ -608,6 +742,14 @@ root = "BundleLimitNativeMain"
 [[lean_exe]]
 name = "fang-bundle-tstp"
 root = "BundleTstpLimitNativeMain"
+
+[[lean_exe]]
+name = "fang-epr-bundle-tstp"
+root = "EprRowMain"
+
+[[lean_exe]]
+name = "fang-epr-check"
+root = "EprCheckMain"
 
 [[lean_exe]]
 name = "fang-expanded-native-named"
@@ -622,16 +764,48 @@ name = "fang-goal-tstp-named"
 root = "GoalDocumentNamedNativeMain"
 
 [[lean_exe]]
+name = "fang-infinite-model-check"
+root = "InfiniteNativeMain"
+
+[[lean_exe]]
+name = "fang-ueq-check"
+root = "UeqNativeMain"
+
+[[lean_exe]]
 name = "fang-model-check"
-root = "ModelNativeMain"
+root = "ModelFastNativeMain"
 
 [[lean_exe]]
 name = "fang-model-tstp"
-root = "ModelExportNativeMain"
+root = "ModelExportFastNativeMain"
 
 [[lean_exe]]
 name = "fang-signed-bundle-native-v6"
-root = "SignedBundleNativeV6Main"
+root = "AssumptionSignedNativeMain"
+
+[[lean_exe]]
+name = "fang-split-bundle-native"
+root = "SplitBundleNativeMain"
+
+[[lean_exe]]
+name = "fang-split-bundle-tstp"
+root = "SplitBundleTstpNativeMain"
+
+[[lean_exe]]
+name = "fang-split-expanded-native"
+root = "SplitExpandedNativeMain"
+
+[[lean_exe]]
+name = "fang-split-goal-tstp-v2"
+root = "SplitGoalTstpNativeMain"
+
+[[lean_exe]]
+name = "fang-split-signed-native-v2"
+root = "SplitSignedNativeV2Main"
+
+[[lean_exe]]
+name = "fang-split-v8-tstp"
+root = "SplitSingleTstpNativeMain"
 
 [[lean_exe]]
 name = "fang-v8-tstp"

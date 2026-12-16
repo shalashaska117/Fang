@@ -5,6 +5,9 @@
 //! objects or annotations go to the bundle producer and checker, and with --output tstp to the bundle exporter
 //! after the checker accepted. Inputs with any role other than axiom, conjectures included, go to the signed
 //! producer and checker, and with --output tstp the proved conjectures of a single file get one document each.
+//! On every path, a compiled or unchecked run first takes the EPR step (`epr.rs`) when it is installed, then the
+//! step order of `models.rs`: refutation pass 1, model slice A, the infinite-model step (`infinite.rs`),
+//! refutation pass 2 and model slice B. With --check none the same steps run without any checker or exporter.
 //! The run record and the first output line record which path ran; the second line names the checking mode.
 
 use std::ffi::OsString;
@@ -54,6 +57,9 @@ pub const KERNEL_UNAVAILABLE: &str = "Kernel replay is not installed in this pac
                                       fallback was performed.";
 pub const KERNEL_SINGLE_ONLY: &str = "Kernel replay covers single-file axiom input; rerun without --check for the \
                                       compiled checker (the default). No fallback was performed.";
+/// `--infinite-model-seconds` with kernel replay or an invalid slice; the command line refuses both first.
+pub const INFINITE_KERNEL: &str = "Infinite-model search requires a finite positive slice and has no kernel replay; rerun \
+                                   without --check kernel. No fallback was performed.";
 pub const KERNEL_TSTP: &str = "TSTP output is not available with --check kernel; rerun with --output status, or \
                                without --check. No fallback was performed.";
 /// A signed input whose documents no installed exporter covers: include directives, or the inputs task when
@@ -178,7 +184,10 @@ pub struct Args {
     pub output: String,
     pub max_solution_bytes: u64,
     pub wall_seconds: f64,
+    pub infinite_model_seconds: Option<f64>,
     pub memory_mib: u64,
+    pub search_workers: u64,
+    pub search_cpu_ms: Option<u64>,
     pub max_input_bytes: u64,
     pub max_certificate_bytes: u64,
     pub max_log_bytes: u64,
@@ -201,9 +210,13 @@ impl Args {
         let tptp_root = text("tptp_root")
             .or_else(|| std::env::var("TPTP").ok().filter(|value| !value.is_empty()))
             .map(PathBuf::from);
-        let (check, check_source) = match text("check") {
-            Some(check) => (check, "explicit".to_string()),
-            None => (DEFAULT_CHECK.to_string(), "default".to_string()),
+        let (check, check_source) = if values.flag("casc") {
+            ("none".to_string(), "casc".to_string())
+        } else {
+            match text("check") {
+                Some(check) => (check, "explicit".to_string()),
+                None => (DEFAULT_CHECK.to_string(), "default".to_string()),
+            }
         };
         Ok(Args {
             input,
@@ -215,7 +228,10 @@ impl Args {
             output: text("output").unwrap_or_else(|| "status".to_string()),
             max_solution_bytes: number("max_solution_bytes"),
             wall_seconds: values.float("wall_seconds").unwrap_or(60.0),
+            infinite_model_seconds: values.float("infinite_model_seconds"),
             memory_mib: number("memory_mib"),
+            search_workers: number("search_workers").max(1),
+            search_cpu_ms: values.int("search_cpu_ms").map(|value| value as u64),
             max_input_bytes: number("max_input_bytes"),
             max_certificate_bytes: number("max_certificate_bytes"),
             max_log_bytes: number("max_log_bytes"),
@@ -232,13 +248,23 @@ impl Args {
     }
 }
 
-/// The SZS problem name: the input's base name without a trailing ".p".
+/// The SZS problem name: the input's base name without a trailing ".p", every control character replaced by `_`
+/// so that the name cannot add a line to the output.
 pub fn problem_name(path: &Path) -> String {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let name = absolute
+    let name: String = absolute
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect();
     match name.strip_suffix(".p") {
         Some(stem) if !stem.is_empty() => stem.to_string(),
         _ => name,
@@ -248,6 +274,25 @@ pub fn problem_name(path: &Path) -> String {
 /// Refuse kernel checking before any input is read: below its minimum limits, or when this installation has no
 /// kernel mode, or with TSTP output. Other TSTP refusals come after routing, before search.
 pub fn requested_features(args: &Args, capability_path: &Path) -> Result<(), Fault> {
+    if let Some(seconds) = args.infinite_model_seconds {
+        if !seconds.is_finite() || seconds <= 0.0 || args.check == "kernel" {
+            return Err(failure(
+                Status::Inappropriate,
+                INFINITE_KERNEL,
+                "capability",
+            ));
+        }
+        // As for the default step, --check none needs only the producer.
+        let capability = Capability::load(capability_path)?;
+        let installed = |name: &str| capability.section_record("infinite_model", name).is_some();
+        if !installed("producer") || (args.check != "none" && !installed("checker")) {
+            return Err(failure(
+                Status::Inappropriate,
+                "Infinite-model search is not installed",
+                "capability",
+            ));
+        }
+    }
     if args.check == "kernel" {
         if KERNEL_MINIMUMS
             .iter()
@@ -257,7 +302,12 @@ pub fn requested_features(args: &Args, capability_path: &Path) -> Result<(), Fau
         }
         let installed = Capability::load(capability_path)
             .ok()
-            .and_then(|capability| capability.section("kernel").cloned());
+            .and_then(|capability| {
+                capability
+                    .section("kernel")
+                    .or_else(|| capability.section("epr_kernel"))
+                    .cloned()
+            });
         if installed.is_none() {
             return Err(failure(
                 Status::Inappropriate,
@@ -275,8 +325,15 @@ pub fn requested_features(args: &Args, capability_path: &Path) -> Result<(), Fau
     Ok(())
 }
 
+pub fn kernel_limits_met(args: &Args) -> bool {
+    KERNEL_MINIMUMS
+        .iter()
+        .all(|(option, minimum)| args.minimum(option) >= *minimum as f64)
+}
+
 /// One run of the command: its arguments, supervisor, record and pinned files.
 pub struct Run {
+    pub command_lifetime: Option<fang_epr_runtime::lifetime::Lifetime>,
     pub args: Args,
     pub supervisor: Supervisor,
     pub manifest: Object,
@@ -284,11 +341,93 @@ pub struct Run {
     pub capability: Capability,
     pub verifier: Verifier,
     pub environment: Environment,
+    /// Original command deadline, before search and model slices narrow it.
+    command_deadline: Instant,
     /// Where the record and the stage records are published for the Forced path, before and after each stage.
     pub published: Option<Published>,
+    /// The search's share of the workers, memory and CPU while the model lane runs beside it (`models.rs`).
+    pub search_split: Option<SearchSplit>,
+    /// Refutation pass 1 on the first task, which the first producer call ran (`first_call`), and the instant that
+    /// call started; pass 1 takes the output for its first task and counts its window from that instant.
+    pub first: Option<(Result<StageOutput, Fault>, Instant)>,
+    /// The single-process --casc (`inproc.rs`): the producers run in this process.
+    pub inproc: Option<super::inproc::InProc>,
+    /// The planned work of the next search producer (`stages::WorkPlan`), set by the step that runs it.
+    pub search_work: Option<SearchWork>,
+    /// The input class whose schedule the producers search with; absent on the version-8 path.
+    pub search_class: Option<super::classify::Class>,
+    pub search_formulas: u64,
+}
+
+/// The pass of a search producer, the work units of its lanes (`stages::WorkPlan`), and those of its last lane when it sleeps through the model window first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchWork {
+    pub pass: super::stages::SearchPass,
+    pub lane_units: u64,
+    pub late_units: Option<u64>,
+}
+
+/// What the search keeps while the model lane runs beside it (`lane.rs`): its lanes, its memory in MiB, its
+/// parallel CPU budget, and the instant until which its last lane sleeps (the end of the model window).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SearchSplit {
+    pub lanes: u64,
+    pub memory_mib: u64,
+    pub cpu_ms: Option<u64>,
+    pub late_until: Option<Instant>,
+}
+
+/// A refusal of the command lifetime with its status: the deadline is a Timeout, an event counter
+/// a ResourceOut, anything else an Error.
+fn command_failure(reason: String) -> Fault {
+    let status = if reason == "global wall-time budget exhausted" {
+        Status::Timeout
+    } else if reason.starts_with("global resource budget exhausted:") {
+        Status::ResourceOut
+    } else {
+        Status::Error
+    };
+    failure(status, reason, "command-budget")
 }
 
 impl Run {
+    pub fn command_budget_check(&self) -> Result<(), Fault> {
+        if let Some(lifetime) = &self.command_lifetime {
+            lifetime.check().map_err(command_failure)?;
+        }
+        Ok(())
+    }
+
+    /// `command_budget_check` without the event counters, for a caller that reads a stage's own
+    /// outcome before the counters can name the budget as its cause.
+    pub fn command_running_check(&self) -> Result<(), Fault> {
+        if let Some(lifetime) = &self.command_lifetime {
+            lifetime.check_running().map_err(command_failure)?;
+        }
+        Ok(())
+    }
+
+    pub fn record_command_usage(&mut self) -> Result<(), Fault> {
+        self.command_budget_check()?;
+        self.record_usage()
+    }
+
+    fn record_usage(&mut self) -> Result<(), Fault> {
+        if let Some(lifetime) = &self.command_lifetime {
+            let mut record = Object::new();
+            record.set("scope", lifetime.scope.as_str());
+            record.set("slice", lifetime.slice.as_str());
+            record.set("memory_max_bytes", lifetime.limits.memory_bytes());
+            for (key, value) in lifetime
+                .usage()
+                .map_err(|e| failure(Status::Error, e, "command-budget"))?
+            {
+                record.set(key, value);
+            }
+            self.manifest.set("command_cgroup", Value::Object(record));
+        }
+        Ok(())
+    }
     pub fn new(
         args: Args,
         supervisor: Supervisor,
@@ -309,17 +448,34 @@ impl Run {
                 ..launcher
             });
         }
+        let mut verifier = Verifier::new(pins, V8_MESSAGES);
+        // --casc trusts the identity record everywhere; the default and kernel modes only on file systems whose ctime
+        // the kernel maintains, and only for entries hashed within a day (`identity.rs`).
+        let trust = if args.check == "none" {
+            super::identity::Trust::Always
+        } else {
+            super::identity::Trust::KernelCtime
+        };
+        verifier.use_record(super::identity::Record::load(&capability.path).with_trust(trust));
         let mut environment = fang_supervisor::child_environment();
         environment.set("LEAN_NUM_THREADS", "1");
         Run {
+            command_lifetime: None,
             args,
+            command_deadline: supervisor.deadline(),
             supervisor,
             manifest,
             root,
             capability,
-            verifier: Verifier::new(pins, V8_MESSAGES),
+            verifier,
             environment,
             published: None,
+            search_split: None,
+            first: None,
+            inproc: None,
+            search_work: None,
+            search_class: None,
+            search_formulas: 0,
         }
     }
 
@@ -340,8 +496,37 @@ impl Run {
             .unwrap_or_default()
     }
 
-    /// Hash the pinned files not hashed yet in this run, in parallel, and list them in the record.
+    /// Select the pinned version-9 executable only for a version-9 producer envelope.
+    /// `stage` hashes the selected binary before execution.
+    fn proof_binary(
+        &self,
+        section: &str,
+        name: &str,
+        split_name: &str,
+        split: bool,
+    ) -> Result<PathBuf, Fault> {
+        if !split {
+            return Ok(self.binary(section, name));
+        }
+        self.capability
+            .section_record("split", split_name)
+            .map(|record| record.path)
+            .ok_or_else(|| {
+                failure(
+                    Status::Inappropriate,
+                    "Version-9 split checking and export are not installed",
+                    "adapter",
+                )
+            })
+    }
+
+    /// Hash the pinned files not hashed yet in this run, after those already in line, and list them in the
+    /// record.
     pub fn verify(&mut self, paths: &[&Path]) -> Result<(), Fault> {
+        self.command_budget_check()?;
+        // In-process producers are the launcher's own code: their binaries are neither run nor verified.
+        let paths = self.executed(paths);
+        let paths = paths.as_slice();
         self.verifier.verify_checked(paths, &mut || {
             self.supervisor.check("adapter", 0.15).map_err(Fault::from)
         })?;
@@ -355,7 +540,38 @@ impl Run {
                     .collect(),
             ),
         );
+        self.manifest.set(
+            "verified_by_identity",
+            Value::Array(
+                self.verifier
+                    .by_record()
+                    .into_iter()
+                    .map(Value::from)
+                    .collect(),
+            ),
+        );
         Ok(())
+    }
+
+    /// The paths of `paths` that a stage executes: all of them, except the in-process producers.
+    pub fn executed<'a>(&self, paths: &[&'a Path]) -> Vec<&'a Path> {
+        paths
+            .iter()
+            .copied()
+            .filter(|path| {
+                self.inproc
+                    .as_ref()
+                    .is_none_or(|inproc| inproc.entry(path).is_none())
+            })
+            .collect()
+    }
+
+    /// Seal `data` for the stages: a 0400 snapshot file, or in memory on the single-process path.
+    pub fn seal(&self, path: &Path, data: &[u8]) -> Result<Snapshot, Fault> {
+        match &self.inproc {
+            Some(inproc) => inproc.seal(path, data),
+            None => Snapshot::create(path, data),
+        }
     }
 
     /// Run one stage: its executable is verified at first use, then the supervisor runs it.
@@ -367,40 +583,236 @@ impl Run {
         stdin: Option<&Path>,
         stdout_limit: Option<u64>,
     ) -> Result<StageOutput, Fault> {
-        let executable = PathBuf::from(&command[0]);
-        self.verify(&[&executable])?;
-        self.publish();
-        let environment = self.environment.clone();
-        let root = self.root.clone();
-        let output = self.supervisor.run(&Stage {
-            name,
-            command,
-            directory,
-            run_root: &root,
-            environment: Some(&environment),
-            stdin,
-            stdout_limit,
-            cwd: None,
-        });
-        self.publish();
+        self.stage_checked(name, command, directory, stdin, stdout_limit, true)
+    }
+
+    /// `stage` for a refutation producer: a result of the model lane may stop it (`models.rs`), and the
+    /// supervisor then ends it with a Timeout that `Supervisor::lane_stopped_main` explains.
+    pub fn search_stage(
+        &mut self,
+        name: &str,
+        command: &[OsString],
+        directory: &Path,
+        stdin: Option<&Path>,
+        stdout_limit: Option<u64>,
+    ) -> Result<StageOutput, Fault> {
+        if self.lane_stopped_main() {
+            self.record_lane_stop();
+            return Err(failure(Status::Timeout, fang_supervisor::LANE_STOP, name));
+        }
+        self.set_stoppable(true);
+        let output = self.stage_checked(name, command, directory, stdin, stdout_limit, true);
+        self.set_stoppable(false);
         output
     }
 
-    /// The search options of one producer run: its time limit is what is left of the current deadline less the
-    /// checker reserve, its memory the command's limit less the margin the model steps also keep.
-    pub fn search_options(&self) -> Vec<OsString> {
+    // The lane (`lane.rs`) through the supervisor, or in process on the single-process path.
+
+    pub fn start_lane(&mut self, lane: Box<dyn fang_supervisor::Lane>) -> Result<(), Fault> {
+        match self.inproc.as_mut() {
+            Some(inproc) => inproc.start_lane(&mut self.supervisor, lane),
+            None => self.supervisor.start_lane(lane, &self.root.clone()),
+        }
+    }
+
+    pub fn stop_lane(&mut self) -> bool {
+        let stopped = match self.inproc.as_mut() {
+            Some(inproc) => inproc.stop_lane(&mut self.supervisor),
+            None => self.supervisor.stop_lane(),
+        };
+        self.record_panics();
+        stopped
+    }
+
+    pub fn wait_lane(&mut self) -> Result<(), Fault> {
+        match self.inproc.as_mut() {
+            Some(inproc) => inproc.wait_lane(&mut self.supervisor),
+            None => self.supervisor.wait_lane(&self.root.clone()),
+        }
+    }
+
+    pub fn lane_stopped_main(&self) -> bool {
+        match &self.inproc {
+            Some(inproc) => inproc.lane_stopped_main(),
+            None => self.supervisor.lane_stopped_main(),
+        }
+    }
+
+    pub fn resume_lane(&mut self) {
+        match self.inproc.as_mut() {
+            Some(inproc) => inproc.resume_lane(),
+            None => self.supervisor.resume_lane(),
+        }
+    }
+
+    pub fn lane_stops(&self) -> u64 {
+        match &self.inproc {
+            Some(inproc) => inproc.lane_stops(),
+            None => self.supervisor.lane_stops(),
+        }
+    }
+
+    fn record_lane_stop(&mut self) {
+        match self.inproc.as_mut() {
+            Some(inproc) => inproc.record_lane_stop(),
+            None => self.supervisor.record_lane_stop(),
+        }
+    }
+
+    fn set_stoppable(&mut self, stoppable: bool) {
+        match self.inproc.as_mut() {
+            Some(inproc) => inproc.set_stoppable(stoppable),
+            None => self.supervisor.set_stoppable(stoppable),
+        }
+    }
+
+    /// The original command deadline, before any step narrows the supervisor's.
+    pub fn command_deadline(&self) -> Instant {
+        self.command_deadline
+    }
+
+    /// `stage` for a stage that reports its own outcome: after it, the command's deadline, limits
+    /// and membership are checked but not its event counters, which the caller checks once it has
+    /// read the stage's own outcome, so that a budget event never hides a rejection.
+    pub fn stage_own_outcome(
+        &mut self,
+        name: &str,
+        command: &[OsString],
+        directory: &Path,
+        stdin: Option<&Path>,
+        stdout_limit: Option<u64>,
+    ) -> Result<StageOutput, Fault> {
+        self.stage_checked(name, command, directory, stdin, stdout_limit, false)
+    }
+
+    fn stage_checked(
+        &mut self,
+        name: &str,
+        command: &[OsString],
+        directory: &Path,
+        stdin: Option<&Path>,
+        stdout_limit: Option<u64>,
+        events: bool,
+    ) -> Result<StageOutput, Fault> {
+        fang_supervisor::trace::mark_with("launcher-stage", name);
+        let executable = PathBuf::from(&command[0]);
+        self.verify(&[&executable])?;
+        self.publish();
+        fang_supervisor::trace::mark_with("launcher-stage-verified", name);
+        let entry = self
+            .inproc
+            .as_ref()
+            .and_then(|inproc| inproc.entry(&executable));
+        let environment = self.environment.clone();
+        let root = self.root.clone();
+        let output = if let (Some(entry), Some(inproc)) = (entry, self.inproc.as_mut()) {
+            inproc.run_stage(
+                &mut self.supervisor,
+                name,
+                command,
+                stdin,
+                stdout_limit,
+                entry,
+            )
+        } else {
+            self.supervisor.run(&Stage {
+                name,
+                command,
+                directory,
+                run_root: &root,
+                environment: Some(&environment),
+                stdin,
+                stdout_limit,
+                cwd: None,
+            })
+        };
+        self.record_panics();
+        if events {
+            self.record_command_usage()?;
+        } else {
+            self.command_running_check()?;
+            self.record_usage()?;
+        }
+        self.publish();
+        fang_supervisor::trace::mark_with("launcher-stage-end", name);
+        output
+    }
+
+    /// The producer and search-lane panics of the single-process path (`inproc::take_panics`), added to the record's
+    /// `in_process_panics`.
+    pub fn record_panics(&mut self) {
+        if self.inproc.is_none() {
+            return;
+        }
+        let panics = super::inproc::take_panics();
+        if panics.is_empty() {
+            return;
+        }
+        let mut listed = match self.manifest.get("in_process_panics") {
+            Some(Value::Array(items)) => items.clone(),
+            _ => Vec::new(),
+        };
+        listed.extend(panics.into_iter().map(Value::from));
+        self.manifest.set("in_process_panics", Value::Array(listed));
+    }
+
+    pub fn has_assumptions(&self) -> bool {
+        self.manifest
+            .get("assumption_roles")
+            .and_then(Value::as_u64)
+            .is_some_and(|count| count > 0)
+    }
+
+    /// Why this run searches with the version-8 schedule, if it does. Assumption-role checking and kernel replay
+    /// accept only version-8 certificates, and an installation without the split checkers cannot check a
+    /// version-9 one. With --check none nothing is checked, so that run keeps the default schedule.
+    fn version8_reason(&self) -> Option<&'static str> {
+        if self.has_assumptions() {
+            Some("assumption-role checking requires certificate version 8")
+        } else if self.args.check == "kernel" {
+            Some("kernel replay requires certificate version 8")
+        } else if self.args.check != "none" && self.capability.section("split").is_none() {
+            Some("version-9 split checking is not installed")
+        } else {
+            None
+        }
+    }
+
+    /// The parallel lanes of the search producer: the search workers, less the one the model lane takes.
+    pub fn search_lanes(&self) -> u64 {
+        self.search_split
+            .map_or(self.args.search_workers, |split| split.lanes)
+    }
+
+    /// The search options of one producer run on `lanes` parallel lanes: its time limit is what is left of the
+    /// current deadline less the checker reserve, its memory the command's limit less the margin the model steps
+    /// also keep. While the model lane runs beside it, memory and CPU are the search's split (`SearchSplit`).
+    pub fn search_options(&self, stats: &Path, lanes: u64) -> Vec<OsString> {
+        let now = Instant::now();
         let left = self
             .supervisor
             .deadline()
-            .saturating_duration_since(Instant::now())
+            .saturating_duration_since(now)
             .as_secs_f64();
-        let seconds = ((left - STAGE_ORDER.search_check_reserve_seconds).floor() as i64).max(1);
-        let memory = self
-            .args
-            .memory_mib
-            .saturating_sub(STAGE_ORDER.memory_margin_mib)
-            .max(16);
-        [
+        let seconds = super::stages::search_seconds(left, &self.args.check);
+        let late_ms = self
+            .search_split
+            .and_then(|split| split.late_until)
+            .map(|until| until.saturating_duration_since(now).as_millis() as u64)
+            .filter(|milliseconds| *milliseconds > 0 && lanes > 1);
+        let memory = self.search_split.map_or_else(
+            || {
+                self.args
+                    .memory_mib
+                    .saturating_sub(STAGE_ORDER.memory_margin_mib)
+                    .max(16)
+            },
+            |split| split.memory_mib,
+        );
+        let cpu_ms = self
+            .search_split
+            .map_or(self.args.search_cpu_ms, |split| split.cpu_ms);
+        let mut result: Vec<OsString> = [
             "--search".to_string(),
             "v3".to_string(),
             "--time-limit".to_string(),
@@ -408,24 +820,95 @@ impl Run {
             "--memory-mib".to_string(),
             memory.to_string(),
             "--set".to_string(),
-            format!("portfolio={}", super::SEARCH_SCHEDULE),
+            format!(
+                "portfolio={}",
+                if self.version8_reason().is_some() {
+                    super::ASSUMPTION_SEARCH_SCHEDULE.to_string()
+                } else {
+                    super::classify::for_input(
+                        self.search_class,
+                        self.search_formulas,
+                        lanes,
+                        self.search_work
+                            .is_some_and(|s| s.pass == super::stages::SearchPass::First),
+                        self.args.check == "none",
+                    )
+                }
+            ),
         ]
         .into_iter()
         .map(OsString::from)
-        .collect()
+        .collect();
+        if lanes > 1 {
+            result.extend(os([
+                "--set".to_string(),
+                format!("parallel_workers={lanes}"),
+                "--set".to_string(),
+                format!("parallel_cpu_ms={}", cpu_ms.unwrap_or(0)),
+                "--stats".to_string(),
+                stats.display().to_string(),
+            ]));
+            if let Some(milliseconds) = late_ms {
+                result.extend(os([
+                    "--set".to_string(),
+                    format!("parallel_late_ms={milliseconds}"),
+                ]));
+            }
+        }
+        // Work units from the plan, not from the time left: the time limit above is only the outer cap. The version-8
+        // route keeps the time-sliced search of its frozen schedule, which its kernel and assumption checks were
+        // qualified with. The last lane gets its own units only when it starts late.
+        if let Some(work) = self
+            .search_work
+            .filter(|_| self.version8_reason().is_none())
+        {
+            result.extend(os([
+                "--set".to_string(),
+                format!("work_limit={}", work.lane_units),
+            ]));
+            if let Some(late) = work.late_units.filter(|_| late_ms.is_some()) {
+                result.extend(os(["--set".to_string(), format!("late_work_limit={late}")]));
+            }
+            // A checked pass paces its slices to the unchecked deadline (`stages::pace_extra_ms`).
+            if let Some(extra) = super::stages::pace_extra_ms(work.pass, left, &self.args.check) {
+                result.extend(os(["--set".to_string(), format!("pace_extra_ms={extra}")]));
+            }
+        }
+        // One lane keeps a stats record too, so that an unsolved run states why each slice stopped. The version-8 route
+        // keeps its frozen command line.
+        if lanes <= 1 && self.version8_reason().is_none() {
+            result.extend(os(["--stats".to_string(), stats.display().to_string()]));
+        }
+        result
+    }
+
+    /// Each sealed file is still the one handed to the stages: its identity and bytes on disk, or, for an in-memory
+    /// file of the single-process path (`inproc.rs`), which has no file that could change, its bytes as held.
+    pub fn verify_sealed(&self, snapshots: &[&Snapshot]) -> Result<(), Fault> {
+        let mut check = || self.supervisor.check_default();
+        for snapshot in snapshots {
+            if !self
+                .inproc
+                .as_ref()
+                .is_some_and(|inproc| inproc.holds(snapshot))
+            {
+                snapshot.verify(&mut check)?;
+            }
+        }
+        Ok(())
     }
 
     /// After execution and before a positive status: the sealed files, the executed binaries' identities, the
     /// memory sample, the run tree's size and the deadline.
     pub fn confirm(&mut self, snapshots: &[&Snapshot], stage: &str) -> Result<(), Fault> {
-        let mut check = || self.supervisor.check_default();
-        for snapshot in snapshots {
-            snapshot.verify(&mut check)?;
-        }
+        fang_supervisor::trace::mark_with("confirm", stage);
+        self.record_command_usage()?;
+        self.verify_sealed(snapshots)?;
         self.verifier.check_identities()?;
         self.supervisor.memory().map_err(Fault::Failure)?;
         self.supervisor.tree_bytes(&self.root)?;
         self.supervisor.check(stage, 0.15).map_err(Fault::Failure)?;
+        fang_supervisor::trace::mark_with("confirmed", stage);
         Ok(())
     }
 
@@ -436,12 +919,14 @@ impl Run {
 
     /// --check none: the producer's candidate stands as the result, with no checker run on it. The sealed files
     /// and certificates must still be the ones the producer read and wrote, and the executed binaries the ones
-    /// hashed before they ran; only the checking step is left out.
-    fn unchecked(&mut self, snapshots: &[&Snapshot]) -> Result<(), Fault> {
+    /// hashed before they ran; only the checking step is left out. `route` names the producer: search, epr,
+    /// model or infinite.
+    pub fn unchecked(&mut self, snapshots: &[&Snapshot], route: &str) -> Result<(), Fault> {
         self.confirm(snapshots, "unchecked")?;
         let mut record = Object::new();
         record.set("reason", NONE_REASON);
         record.set("trust", "the producer");
+        record.set("route", route);
         self.manifest.set("unchecked", Value::Object(record));
         Ok(())
     }
@@ -456,7 +941,10 @@ impl Run {
         solution: &str,
     ) -> Result<(), Fault> {
         let name = self.input_name();
-        let saved = self.supervisor.deadline();
+        // Export starts only after acceptance. Search slices no longer need
+        // their remaining time; output may use the original command budget.
+        // Keep that deadline for post-export integrity checks as well.
+        let saved = self.command_deadline;
         let reserve = Duration::from_secs_f64(STAGE_ORDER.export_reserve_seconds);
         self.supervisor
             .set_deadline(saved.checked_sub(reserve).unwrap_or(saved));
@@ -539,17 +1027,86 @@ fn os(items: impl IntoIterator<Item = impl Into<OsString>>) -> Vec<OsString> {
     items.into_iter().map(Into::into).collect()
 }
 
-/// The pipeline of one run after the record and run directory exist: routing, then the path's stages.
+/// The status a model candidate stands for, checked or not: a countermodel for a goal task, a model of the
+/// inputs otherwise. The model and infinite-model checkers accept by the same rule.
+pub fn model_status(kind: &str) -> &'static str {
+    if kind == "goal" {
+        "CounterSatisfiable"
+    } else {
+        "Satisfiable"
+    }
+}
+
+/// Record that a step of the order started: `epr`, `search-1`, `model-a`, `infinite`, `search-2`, `model-b`,
+/// or `search` for a single refutation.
+pub fn route_ran(run: &mut Run, step: &str) {
+    if let Some(Value::Object(routes)) = run.manifest.get_mut("routes")
+        && let Some(Value::Array(ran)) = routes.get_mut("ran")
+    {
+        ran.push(Value::from(step));
+    }
+}
+
+/// Record the step that gave the pipeline's positive status, and whether a Lean checker accepted it.
+pub fn route_answered(run: &mut Run, step: &str) {
+    let checked = run.args.check != "none";
+    if let Some(Value::Object(routes)) = run.manifest.get_mut("routes") {
+        routes.set("answered", step);
+        routes.set("checked", checked);
+    }
+}
+
+/// The pipeline of one run after the record and run directory exist: routing, then the path's stages. The
+/// `routes` record lists the steps that ran and the one that answered.
 pub fn pipeline(run: &mut Run) -> Result<(String, String), Fault> {
+    let mut routes = Object::new();
+    routes.set("ran", Value::Array(Vec::new()));
+    routes.set("answered", Value::Null);
+    routes.set("checked", false);
+    run.manifest.set("routes", Value::Object(routes));
+    routed(run)
+}
+
+fn routed(run: &mut Run) -> Result<(String, String), Fault> {
     run.manifest
         .set("capability", Value::Object(run.capability.value().clone()));
     run.manifest
         .set("capability_sha256", run.capability.sha256.as_str());
     let launcher = std::env::current_exe()
         .map_err(|_| Fault::Value("Cannot locate the running launcher".to_string()))?;
+    // Hashed from the start, before the input is routed: with --check none the signed path's conjecture lister,
+    // which most inputs run first, and on every route that takes the EPR step the EPR producer, which runs first
+    // or second. The launcher's own hash, needed first, starts at once beside them (`verify` below).
+    let mut early = Vec::new();
+    if run.capability.first_call() {
+        // The first producer call runs the signed task producer first, in both modes: the single-file one for a
+        // single file without includes, else the cited one, which also lists the goals with --check none.
+        early.extend(
+            run.capability
+                .section_record("signed", "single_producer")
+                .map(|record| record.path),
+        );
+        early.extend(
+            run.capability
+                .section_record("signed", "producer")
+                .map(|record| record.path),
+        );
+    } else if run.args.check == "none"
+        && let Some(lister) = run.capability.section_record("signed", "producer")
+    {
+        early.push(lister.path);
+    }
+    if super::epr::applies(run) {
+        early.push(run.binary("epr", "producer"));
+    }
+    // In-process producers (`inproc.rs`) are neither run nor verified.
+    let early: Vec<&Path> = run.executed(&early.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+    run.verifier.start(&early);
+    fang_supervisor::trace::mark("launcher-hash");
     run.verify(&[&launcher])?;
+    fang_supervisor::trace::mark("launcher-verified");
     let data = run.read_regular(&run.args.input.clone(), run.args.max_input_bytes)?;
-    let source = Snapshot::create(&run.root.join("input.p"), &data)?;
+    let source = run.seal(&run.root.join("input.p"), &data)?;
     let mut input = Object::new();
     input.set(
         "caller_path",
@@ -562,7 +1119,11 @@ pub fn pipeline(run: &mut Run) -> Result<(String, String), Fault> {
     input.set("sha256", source.sha256.as_str());
     input.set(
         "child_identity",
-        "0400 file in the run directory; identity and hash checked after every child",
+        if run.inproc.is_some() {
+            "held in memory for the in-process producers (single-process --casc); its bytes are what they read"
+        } else {
+            "0400 file in the run directory; identity and hash checked after every child"
+        },
     );
     run.manifest.set("input", Value::Object(input));
     let name = run.input_name();
@@ -600,8 +1161,31 @@ pub fn pipeline(run: &mut Run) -> Result<(String, String), Fault> {
         };
         files = signed::discover(&name, data.clone(), &base, tptp.as_deref(), &mut read)?;
     }
+    fang_supervisor::trace::mark("discovered");
     let route = signed::route(&files, plain_bundle);
     run.manifest.set("path", route);
+    // The existing EPR/model/export checkers frame every captured file before include selection.
+    // They refuse an assumption role even when its formula is excluded by a selection.
+    let assumptions = signed::assumption_count(&files);
+    if assumptions > 0 {
+        run.manifest
+            .set("assumption_roles", Value::from(assumptions as u64));
+        let mut selected = Object::new();
+        selected.set("name", "v4-frozen-without-avatar");
+        selected.set(
+            "reason",
+            "assumption-role checking requires certificate version 8",
+        );
+        selected.set("portfolio", super::ASSUMPTION_SEARCH_SCHEDULE);
+        run.manifest.set("search_schedule", Value::Object(selected));
+        if run.args.output == "tstp" {
+            return Err(failure(
+                Status::Inappropriate,
+                signed::TSTP_ASSUMPTION,
+                "capability",
+            ));
+        }
+    }
     let tstp = run.capability.section("tstp").cloned();
     let has = |name: &str| {
         tstp.as_ref()
@@ -620,6 +1204,13 @@ pub fn pipeline(run: &mut Run) -> Result<(String, String), Fault> {
         return Err(failure(Status::Inappropriate, message, "capability"));
     }
     let kernel_installed = run.capability.section("kernel").is_some();
+    if run.args.check == "kernel" && run.capability.section("epr_kernel").is_some() {
+        route_ran(run, "epr");
+        if let Some(result) = super::epr_kernel::pipeline(run, &files, route == "signed")? {
+            route_answered(run, "epr");
+            return Ok(result);
+        }
+    }
     if run.args.check == "kernel" && (route != "single" || !kernel_installed) {
         let message = if kernel_installed {
             KERNEL_SINGLE_ONLY
@@ -654,25 +1245,125 @@ pub fn pipeline(run: &mut Run) -> Result<(String, String), Fault> {
             "capability",
         ));
     }
+    // Input with assumption roles recorded its schedule above.
+    if assumptions == 0 {
+        if let Some(reason) = run.version8_reason() {
+            let mut selected = Object::new();
+            selected.set("name", "v4-frozen-without-avatar");
+            selected.set("reason", reason);
+            selected.set("portfolio", super::ASSUMPTION_SEARCH_SCHEDULE);
+            run.manifest.set("search_schedule", Value::Object(selected));
+        } else {
+            let features = super::classify::features(&files);
+            let class = super::classify::class(&features);
+            run.search_class = Some(class);
+            run.search_formulas = features.formulas();
+            let mut record = super::classify::record(&features, class, run.args.search_workers);
+            let order = |probe| {
+                super::classify::for_input(
+                    Some(class),
+                    run.search_formulas,
+                    run.args.search_workers,
+                    probe,
+                    run.args.check == "none",
+                )
+            };
+            let full = order(false);
+            if full.contains("premise_rank:32,") {
+                record.set("name", "v15-ranked-coverage-strategy-lrs");
+            }
+            record.set("portfolio", full);
+            record.set("probe_portfolio", order(true));
+            run.manifest.set("search_schedule", Value::Object(record));
+        }
+    }
     let binaries = route_binaries(run, route, &files);
     let paths: Vec<&Path> = binaries.iter().map(PathBuf::as_path).collect();
+    let paths = run.executed(&paths);
+    fang_supervisor::trace::mark("routed");
     run.verifier.start(&paths);
-    let mut stages = super::models::ModelStages::new(run, &files)?;
+    fang_supervisor::trace::mark("hashing-started");
+    let mut stages = if assumptions > 0 {
+        None
+    } else {
+        super::models::ModelStages::new(run, &files)?
+    };
+    if run.args.check == "compiled" {
+        let checkers = checker_binaries(run, route, stages.is_some());
+        let paths: Vec<&Path> = checkers.iter().map(PathBuf::as_path).collect();
+        run.verifier.defer_beside(&paths);
+    }
+    fang_supervisor::trace::mark("model-stages");
+    // The signed path takes the EPR step after its checker (with --check none, its producer) has listed the
+    // conjectures; the infinite-model step runs inside the step order, which has that listing on every path.
+    if route != "signed"
+        && let Some(found) = super::epr::first_step(run, &files, None, None)?
+    {
+        return Ok(found);
+    }
     match route {
         "signed" => signed_pipeline(run, &source, &files, stages.as_mut()),
-        "bundle" => {
-            super::models::around(run, stages.as_mut(), "bundle", None, &mut |run, attempt| {
-                bundle_pipeline(run, &source, attempt)
-            })
-        }
-        _ => super::models::around(run, stages.as_mut(), "single", None, &mut |run, attempt| {
-            single_pipeline(run, &source, attempt)
-        }),
+        "bundle" => super::models::around(
+            run,
+            stages.as_mut(),
+            &files,
+            "bundle",
+            None,
+            &mut |run, attempt| bundle_pipeline(run, &source, attempt),
+        ),
+        _ => super::models::around(
+            run,
+            stages.as_mut(),
+            &files,
+            "single",
+            None,
+            &mut |run, attempt| single_pipeline(run, &source, attempt),
+        ),
     }
 }
 
-/// The pinned files a run on `route` may execute, which it starts hashing once the input is routed (see
-/// `PER_RUN`, before_execution).
+/// The checkers of the later steps a compiled run on `route` may execute, in the order it may first need them:
+/// the EPR checker when the EPR step applies, the model checker when the run has model steps, the infinite-model
+/// checker and the unit-equality completion checker when their steps apply, and the route checker's version-9
+/// variant when the schedule may produce version 9. The route checker itself is in the main line
+/// (`route_binaries`). The run keeps these for a second background line with `BESIDE_THREADS` threads, which
+/// starts when refutation pass 1 ends without an answer and a model or completion step follows
+/// (`models::around`); one needed before that is hashed at once with the automatic thread count (see `PER_RUN`,
+/// before_execution).
+fn checker_binaries(run: &Run, route: &str, models: bool) -> Vec<PathBuf> {
+    let record = |section: &str, name: &str| {
+        run.capability
+            .section_record(section, name)
+            .map(|record| record.path)
+    };
+    let split = match route {
+        "single" => "checker",
+        "bundle" => "bundle_checker",
+        _ => "signed_checker",
+    };
+    let mut paths = Vec::new();
+    if super::epr::applies(run) {
+        paths.extend(record("epr", "checker"));
+    }
+    if models {
+        paths.extend(record("model", "checker"));
+    }
+    if super::infinite::applies(run) {
+        paths.extend(record("infinite_model", "checker"));
+    }
+    // The completion step skips input with assumption roles.
+    if super::ueq::applies(run) && !run.has_assumptions() {
+        paths.extend(record("ueq_completion", "checker"));
+    }
+    if run.version8_reason().is_none() {
+        paths.extend(record("split", split));
+    }
+    paths
+}
+
+/// The pinned files a run on `route` may execute in its refutation passes, in the order they first run, after
+/// the EPR producer when the EPR step applies; the run starts hashing them once the input is routed (see
+/// `PER_RUN`, before_execution). The checkers of later steps are left to `checker_binaries`.
 fn route_binaries(run: &Run, route: &str, files: &[BundleFile]) -> Vec<PathBuf> {
     let check = run.args.check.as_str();
     let tstp = run.args.output == "tstp";
@@ -691,25 +1382,64 @@ fn route_binaries(run: &Run, route: &str, files: &[BundleFile]) -> Vec<PathBuf> 
         }
         ("single", "none") => vec![run.binary("", "engine")],
         ("single", _) => vec![run.binary("", "engine"), run.binary("", "checker")],
-        ("bundle", "none") => named("bundle", &["producer"]),
-        ("signed", _) => vec![
+        ("signed", "none") if run.capability.first_call() => vec![signed_producer(run, files).1],
+        ("signed", "none") => vec![
+            run.binary("signed", "producer"),
             signed_producer(run, files).1,
-            run.binary("signed", "checker"),
         ],
+        // The checker lists the conjectures before the producer runs.
+        ("signed", _) => vec![
+            run.binary("signed", "checker"),
+            signed_producer(run, files).1,
+        ],
+        (section, "none") => named(section, &["producer"]),
         (section, _) => named(section, &["producer", "checker"]),
     };
     if tstp && check == "compiled" {
         paths.extend(match route {
             "single" => named("tstp", &["exporter"]),
             "bundle" => named("tstp", &["bundle_exporter"]),
-            _ => named("tstp", &["goal_exporter", "inputs_exporter"]),
+            _ => named(
+                "tstp",
+                &["goal_exporter", "inputs_exporter", "cited_exporter"],
+            ),
         });
     }
-    if check == "compiled" {
-        paths.extend(named("model", &["producer", "checker"]));
-        if tstp {
-            paths.extend(named("model", &["exporter"]));
+    // The model producer and exporter are hashed when the model step first runs them; a run that ends in pass 1
+    // never reads them. The EPR step runs its producer before the refutation passes, so it is hashed first (it
+    // is already in line from the start of `routed`). The infinite-model producer, like the model producer, is
+    // hashed when the infinite-model step first runs it.
+    // With the model lane (`lane::applies`) both producers start beside refutation pass 2, so they are hashed
+    // right after the search producer, which pass 1 needs first, whatever comes before it on the route.
+    if super::lane::applies(run) {
+        let mut lane = Vec::new();
+        if super::infinite::applies(run) {
+            lane.extend(named("infinite_model", &["producer"]));
         }
+        lane.extend(named("model", &["producer"]));
+        let producer = match route {
+            "single" => single_producer(run),
+            "signed" => signed_producer(run, files).1,
+            section => run.binary(section, "producer"),
+        };
+        let at = paths
+            .iter()
+            .rposition(|path| *path == producer)
+            .map_or(paths.len(), |index| index + 1);
+        paths.splice(at..at, lane);
+    }
+    if super::epr::applies(run) {
+        // With the first producer call the EPR producer runs only after it, on EPR input.
+        let at = if route == "signed" && run.capability.first_call() {
+            let producer = signed_producer(run, files).1;
+            paths
+                .iter()
+                .position(|path| *path == producer)
+                .map_or(0, |index| index + 1)
+        } else {
+            0
+        };
+        paths.splice(at..at, named("epr", &["producer"]));
     }
     paths
 }
@@ -749,6 +1479,39 @@ pub fn pass_tag(attempt: u32) -> String {
     }
 }
 
+/// The producer's saturation claim: the prepared clauses saturated under a complete configuration, so they are
+/// satisfiable. With --check none it is reported unchecked, as Satisfiable, or CounterSatisfiable for a goal task (the
+/// axioms and that negated conjecture); no checker can confirm it, so in the checked modes it is GaveUp and the run
+/// goes on to the model steps. Input with assumption roles gets no claim in any mode, as the model, EPR and completion
+/// steps skip it.
+fn saturation_status(
+    run: &mut Run,
+    snapshots: &[&Snapshot],
+    goal: bool,
+) -> Result<(String, String), Fault> {
+    run.manifest.set("producer_outcome", "saturated");
+    if run.has_assumptions() {
+        return Ok((
+            "GaveUp".to_string(),
+            "The search saturated; input with assumption roles gets no saturation claim"
+                .to_string(),
+        ));
+    }
+    if run.args.check == "none" {
+        run.unchecked(snapshots, "saturation")?;
+        let status = if goal {
+            "CounterSatisfiable"
+        } else {
+            "Satisfiable"
+        };
+        return Ok((status.to_string(), NONE_REASON.to_string()));
+    }
+    Ok((
+        "GaveUp".to_string(),
+        "The search saturated; a saturation claim has no checker".to_string(),
+    ))
+}
+
 /// Single-file refutation: the engine's candidate, then the compiled checker or kernel replay.
 fn single_pipeline(
     run: &mut Run,
@@ -758,47 +1521,61 @@ fn single_pipeline(
     let tag = pass_tag(attempt);
     let search_name = format!("search{tag}");
     let mut command = os([single_producer(run)]);
-    command.extend(run.search_options());
-    let output = run.stage(
+    command.extend(run.search_options(
+        &run.root.join(format!("{search_name}-stats.json")),
+        run.search_lanes(),
+    ));
+    let output = run.search_stage(
         &search_name,
         &command,
         &run.root.join(&search_name),
         Some(source.argument()),
         Some(run.args.max_certificate_bytes),
     )?;
-    let mut check = || run.supervisor.check_default();
-    source.verify(&mut check)?;
+    run.verify_sealed(&[source])?;
     let record = record_object(&output);
     let (status, reason) =
         protocol::engine_outcome(&record, &output.stdout, &output.stderr, &read_back(source))
             .map_err(|error| contract(error, "search"))?;
+    if status == "saturated" {
+        return saturation_status(run, &[source], false);
+    }
     run.manifest.set("producer_outcome", status.as_str());
     if status != "candidate" {
         return Ok((status, reason));
     }
     let proof_name = format!("proof{tag}.fang");
-    let certificate = Snapshot::create(&run.root.join(&proof_name), &output.stdout)?;
+    let certificate = run.seal(&run.root.join(&proof_name), &output.stdout)?;
+    let version = protocol::certificate_version(&output.stdout).expect("producer contract checked");
     let mut details = Object::new();
     details.set("bytes", Value::from(output.stdout.len() as u64));
     details.set("sha256", certificate.sha256.as_str());
-    details.set("version", Value::from(8i64));
+    details.set("version", Value::from(version));
     details.set("preprocessing", LANGUAGE);
     details.set("accepted", false);
     details.set("file", proof_name.as_str());
     run.manifest.set("certificate", Value::Object(details));
     if run.args.check == "kernel" {
+        if version != 8 {
+            return Err(failure(
+                Status::Inappropriate,
+                "Kernel replay requires certificate version 8",
+                &search_name,
+            ));
+        }
         let result = super::kernel::kernel_check(run, source, &certificate)?;
         run.confirm(&[source, &certificate], "checked")?;
         set_accepted(run);
         return Ok(result);
     }
     if run.args.check == "none" {
-        run.unchecked(&[source, &certificate])?;
+        run.unchecked(&[source, &certificate], "search")?;
         return Ok(("Unsatisfiable".to_string(), NONE_REASON.to_string()));
     }
     let checker_name = format!("checker{tag}");
     let command = os([
-        run.binary("", "checker").into_os_string(),
+        run.proof_binary("", "checker", "checker", version == 9)?
+            .into_os_string(),
         source.argument().as_os_str().to_os_string(),
         certificate.argument().as_os_str().to_os_string(),
     ]);
@@ -826,9 +1603,7 @@ fn single_pipeline(
             "checker",
         ));
     }
-    let mut check = || run.supervisor.check_default();
-    source.verify(&mut check)?;
-    certificate.verify(&mut check)?;
+    run.verify_sealed(&[source, &certificate])?;
     let captured = run.read_regular(
         &run.root.join(&search_name).join("stdout"),
         run.args.max_certificate_bytes,
@@ -842,7 +1617,8 @@ fn single_pipeline(
     }
     if run.args.output == "tstp" {
         let command = os([
-            run.binary("tstp", "exporter").into_os_string(),
+            run.proof_binary("tstp", "exporter", "exporter", version == 9)?
+                .into_os_string(),
             source.argument().as_os_str().to_os_string(),
             certificate.argument().as_os_str().to_os_string(),
             run.input_name().into(),
@@ -874,8 +1650,12 @@ fn set_accepted(run: &mut Run) {
     }
 }
 
-/// The bytes a snapshot holds, read back from its file.
+/// The bytes a snapshot holds, read back from its file; an in-memory seal of the single-process path (`inproc.rs`) has
+/// no file, and its bytes are the ones held.
 fn read_back(snapshot: &Snapshot) -> Vec<u8> {
+    if super::inproc::in_memory(snapshot) {
+        return snapshot.data.clone();
+    }
     std::fs::read(snapshot.argument()).unwrap_or_default()
 }
 
@@ -913,7 +1693,10 @@ fn bundle_pipeline(
     );
     let search_name = format!("search{tag}");
     let mut command = os([run.binary("bundle", "producer")]);
-    command.extend(run.search_options());
+    command.extend(run.search_options(
+        &run.root.join(format!("{search_name}-stats.json")),
+        run.search_lanes(),
+    ));
     command.push(
         std::path::absolute(&run.args.input)
             .unwrap_or_default()
@@ -923,18 +1706,20 @@ fn bundle_pipeline(
         command.push("--tptp-root".into());
         command.push(root.clone().into_os_string());
     }
-    let output = run.stage(
+    let output = run.search_stage(
         &search_name,
         &command,
         &run.root.join(&search_name),
         None,
         Some(run.args.max_certificate_bytes),
     )?;
-    let mut check = || run.supervisor.check_default();
-    source.verify(&mut check)?;
+    run.verify_sealed(&[source])?;
     let outcome = bundle::producer_outcome(&record_object(&output), &output.stdout, &output.stderr)
         .map_err(|error| contract(error, "search"))?;
     let info = match outcome {
+        bundle::Outcome::Status(status, _) if status == "saturated" => {
+            return saturation_status(run, &[source], false);
+        }
         bundle::Outcome::Status(status, reason) => {
             run.manifest.set("producer_outcome", status.as_str());
             return Ok((status, reason));
@@ -966,7 +1751,7 @@ fn bundle_pipeline(
             kept_source = Some(data);
             continue;
         }
-        let snapshot = Snapshot::create(&run.root.join(format!("bundle{tag}-{index}.p")), &data)?;
+        let snapshot = run.seal(&run.root.join(format!("bundle{tag}-{index}.p")), &data)?;
         sealed.push((root_name.clone(), path.clone(), location.clone(), snapshot));
     }
     let source_data = kept_source.unwrap_or_default();
@@ -1013,11 +1798,12 @@ fn bundle_pipeline(
     details.set("objects", info.objects.clone());
     run.manifest.set("bundle", Value::Object(details));
     let proof_name = format!("proof{tag}.fang");
-    let certificate = Snapshot::create(&run.root.join(&proof_name), &output.stdout)?;
+    let certificate = run.seal(&run.root.join(&proof_name), &output.stdout)?;
+    let version = protocol::certificate_version(&output.stdout).expect("producer contract checked");
     let mut cert = Object::new();
     cert.set("bytes", Value::from(output.stdout.len() as u64));
     cert.set("sha256", certificate.sha256.as_str());
-    cert.set("version", Value::from(8i64));
+    cert.set("version", Value::from(version));
     cert.set("preprocessing", LANGUAGE);
     cert.set("accepted", false);
     cert.set("file", proof_name.as_str());
@@ -1034,12 +1820,13 @@ fn bundle_pipeline(
         .chain(std::iter::once(&certificate))
         .collect();
     if run.args.check == "none" {
-        run.unchecked(&snapshots)?;
+        run.unchecked(&snapshots, "search")?;
         return Ok(("Unsatisfiable".to_string(), NONE_REASON.to_string()));
     }
     let checker_name = format!("checker{tag}");
     let mut command = os([
-        run.binary("bundle", "checker").into_os_string(),
+        run.proof_binary("bundle", "checker", "bundle_checker", version == 9)?
+            .into_os_string(),
         certificate.argument().as_os_str().to_os_string(),
     ]);
     command.extend(arguments.iter().cloned());
@@ -1067,10 +1854,7 @@ fn bundle_pipeline(
             "checker",
         ));
     }
-    let mut check = || run.supervisor.check_default();
-    for snapshot in &snapshots {
-        snapshot.verify(&mut check)?;
-    }
+    run.verify_sealed(&snapshots)?;
     let captured = run.read_regular(
         &run.root.join(&search_name).join("stdout"),
         run.args.max_certificate_bytes,
@@ -1084,7 +1868,8 @@ fn bundle_pipeline(
     }
     if run.args.output == "tstp" {
         let mut command = os([
-            run.binary("tstp", "bundle_exporter").into_os_string(),
+            run.proof_binary("tstp", "bundle_exporter", "bundle_exporter", version == 9)?
+                .into_os_string(),
             certificate.argument().as_os_str().to_os_string(),
         ]);
         command.extend(arguments.iter().cloned());
@@ -1140,10 +1925,7 @@ fn signed_tasks(
         let snapshot = if index == 0 {
             None
         } else {
-            Some(Snapshot::create(
-                &run.root.join(format!("signed-{index}.p")),
-                &file.data,
-            )?)
+            Some(run.seal(&run.root.join(format!("signed-{index}.p")), &file.data)?)
         };
         sealed.push((
             file.root.clone(),
@@ -1191,21 +1973,35 @@ fn signed_tasks(
     run.manifest.set("signed", Value::Object(record));
     let checker = run.binary("signed", "checker");
     let (producer_kind, producer) = signed_producer(run, files);
-    let mut command = os([checker.clone().into_os_string(), "--goals".into()]);
-    command.extend(triples.iter().cloned());
-    let output = run.stage("goals", &command, &run.root.join("goals"), None, None)?;
-    let listed = match signed::listing(&record_object(&output), &output.stdout, &output.stderr)
-        .map_err(|error| contract(error, "goals"))?
-    {
-        Listing::Rejected(status) => {
-            let diagnostic = ascii_text(&output.stderr);
-            let diagnostic = python_strip(&diagnostic);
-            return Ok((
-                status,
-                format!("The signed checker rejected the bundle while listing goals: {diagnostic}"),
-            ));
+    let unchecked = run.args.check == "none";
+    // The first producer call (`first_call`): with --check none it lists the goals in place of the listing stage; in
+    // both modes it classifies the tasks in place of the EPR step's classification stages and runs refutation pass 1
+    // on the first task.
+    let first = run.capability.first_call() && stages.is_some();
+    let classify = signed::assumption_count(files) == 0 && super::epr::applies(run);
+    let entry = FirstEntry {
+        producer: &producer,
+        kind: producer_kind,
+        source,
+        file: &sealed[0],
+        triples: &triples,
+        classify,
+    };
+    let mut called = None;
+    if first && unchecked {
+        match first_call(run, &entry)? {
+            First::Called(call) => called = Some(call),
+            First::Rejected(status, reason) => return Ok((status, reason)),
+            First::Stopped => {}
         }
-        Listing::Listed(items) => items,
+    }
+    let listed = match &called {
+        Some(call) => Ok(call.listed.clone()),
+        None => goal_listing(run, &checker, &triples)?,
+    };
+    let listed = match listed {
+        Ok(listed) => listed,
+        Err(rejected) => return Ok(rejected),
     };
     if let Some(Value::Object(signed)) = run.manifest.get_mut("signed") {
         signed.set(
@@ -1220,6 +2016,34 @@ fn signed_tasks(
             ),
         );
     }
+    if first && !unchecked {
+        // Compiled mode: the checker listed the goals; the producer's own listing must agree with it.
+        if let First::Called(call) = first_call(run, &entry)? {
+            if call.listed != listed {
+                return Err(failure(
+                    Status::Error,
+                    "The first producer call listed other conjectures than the signed checker",
+                    "produce-first",
+                ));
+            }
+            called = Some(call);
+        }
+    }
+    let classified = called
+        .as_ref()
+        .filter(|_| classify)
+        .map(|call| call.classes.clone());
+    if signed::assumption_count(files) == 0
+        && let Some(found) =
+            super::epr::first_step(run, files, Some(&listed), classified.as_deref())?
+    {
+        return Ok(found);
+    }
+    if let Some(call) = called
+        && let Some(output) = call.search
+    {
+        run.first = Some((output, call.started));
+    }
     let single_file = sealed.len() == 1;
     let has_objects = files.first().is_some_and(|file| file.data.contains(&b'"'));
     let mut refute = |run: &mut Run, attempt: u32| -> Result<(String, String), Fault> {
@@ -1231,14 +2055,222 @@ fn signed_tasks(
             &listed,
             &producer,
             producer_kind,
-            &checker,
             attempt,
             single_file,
             has_objects,
         )
     };
-    super::models::around(run, stages, "signed", Some(&listed), &mut refute)
+    super::models::around(run, stages, files, "signed", Some(&listed), &mut refute)
 }
+
+/// The goal listing stage: the signed checker's in compiled mode, the producer's with --check none. Its result is the
+/// listing, or the status and reason of a rejection.
+fn goal_listing(
+    run: &mut Run,
+    checker: &Path,
+    triples: &[OsString],
+) -> Result<Result<Vec<Item>, (String, String)>, Fault> {
+    let unchecked = run.args.check == "none";
+    let lister = if unchecked {
+        run.binary("signed", "producer")
+    } else {
+        checker.to_path_buf()
+    };
+    let mut command = os([lister.into_os_string()]);
+    if unchecked {
+        // Unchecked runs list goals with the producer. `--search v3` gives the listing the final limits record that the
+        // checker and the producer's tasks also use; without it the producer applies the second release's formula
+        // height of 64.
+        command.extend(os(["--search", "v3"]));
+    }
+    command.push("--goals".into());
+    command.extend(triples.iter().cloned());
+    let output = run.stage("goals", &command, &run.root.join("goals"), None, None)?;
+    let listing = if unchecked {
+        signed::producer_listing(&record_object(&output), &output.stdout, &output.stderr)
+    } else {
+        signed::listing(&record_object(&output), &output.stdout, &output.stderr)
+    };
+    match listing.map_err(|error| contract(error, "goals"))? {
+        Listing::Rejected(status) => Ok(Err(listing_rejected(status, &output.stderr, unchecked))),
+        Listing::Listed(items) => Ok(Ok(items)),
+    }
+}
+
+fn listing_rejected(status: String, stderr: &[u8], unchecked: bool) -> (String, String) {
+    let diagnostic = ascii_text(stderr);
+    let diagnostic = python_strip(&diagnostic);
+    (
+        status,
+        format!(
+            "The signed {} rejected the bundle while listing goals: {diagnostic}",
+            if unchecked { "producer" } else { "checker" }
+        ),
+    )
+}
+
+/// What the first producer call needs: the task producer and its kind, the sealed input, its first file and the
+/// file triples, and whether to classify the tasks.
+struct FirstEntry<'a> {
+    producer: &'a Path,
+    kind: signed::Producer,
+    source: &'a Snapshot,
+    file: &'a (String, String, Option<PathBuf>, Option<Snapshot>),
+    triples: &'a [OsString],
+    classify: bool,
+}
+
+/// The first producer call's result: the listing, the classification lines, the output of refutation pass 1 on the
+/// first task (None when every task is EPR), or its failure when that output passes the certificate limit, and the
+/// instant the call started, which starts pass 1.
+struct FirstCall {
+    listed: Vec<Item>,
+    classes: Vec<(String, super::epr::Class)>,
+    search: Option<Result<StageOutput, Fault>>,
+    started: Instant,
+}
+
+enum First {
+    Called(Box<FirstCall>),
+    /// The producer rejected the bundle while listing goals (--check none): the status and reason.
+    Rejected(String, String),
+    /// The call stopped at a limit before its envelope, or (compiled mode) the producer could not list the bundle the
+    /// checker listed: the listing and classification stages run as without the first call.
+    Stopped,
+}
+
+/// Room for the first call's envelope beside the task's certificate in the stdout limit.
+const FIRST_ENVELOPE_BYTES: u64 = 1 << 20;
+
+/// The first producer call: `--first [--epr-classify]` on the task producer, with refutation pass 1's search options.
+/// The producer's time limit counts from the end of its envelope; the stage deadline leaves the listing and the
+/// classification the time the EPR step gives its classification, then pass 1's window.
+fn first_call(run: &mut Run, entry: &FirstEntry) -> Result<First, Fault> {
+    let saved = run.supervisor.deadline();
+    let started = Instant::now();
+    let window = Duration::from_secs_f64(
+        super::stages::STAGE_ORDER.pass_one_seconds
+            + super::stages::search_check_reserve(&run.args.check),
+    );
+    run.supervisor.set_deadline(saved.min(started + window));
+    let mut command = os([entry.producer.as_os_str().to_os_string()]);
+    // Pass 1's planned work (`stages::WorkPlan`), as `lane::pass` and `models::first_pass` give it.
+    run.search_work = Some(SearchWork {
+        pass: super::stages::SearchPass::First,
+        lane_units: super::stages::pass_units(
+            super::stages::SearchPass::First,
+            run.args.wall_seconds,
+            &run.args.check,
+        ),
+        late_units: None,
+    });
+    command.extend(run.search_options(
+        &run.root.join("produce-first-stats.json"),
+        run.search_lanes(),
+    ));
+    run.search_work = None;
+    if entry.kind == signed::Producer::CitedBundle && run.args.check == "none" {
+        command.push(signed::DISCOVERY_WHOLE_LIMIT.into());
+    }
+    command.push("--first".into());
+    if entry.classify {
+        command.push("--epr-classify".into());
+    }
+    if entry.kind == signed::Producer::NamedSingle {
+        command.extend(os([entry.file.0.clone(), entry.file.1.clone()]));
+        command.push(entry.source.argument().as_os_str().to_os_string());
+    } else {
+        command.extend(entry.triples.iter().cloned());
+    }
+    let preamble = if entry.classify {
+        (run.supervisor.started
+            + Duration::from_secs_f64(super::stages::EPR_STEP.share * run.args.wall_seconds))
+        .max(started)
+    } else {
+        started
+    };
+    run.supervisor.set_deadline(saved.min(preamble + window));
+    let limit = run
+        .args
+        .max_certificate_bytes
+        .saturating_add(FIRST_ENVELOPE_BYTES);
+    let name = "produce-first";
+    let output = run.search_stage(name, &command, &run.root.join(name), None, Some(limit));
+    run.supervisor.set_deadline(saved);
+    let output = match output {
+        Ok(output) => output,
+        Err(Fault::Failure(error))
+            if matches!(
+                error.status,
+                Status::Timeout | Status::ResourceOut | Status::MemoryOut
+            ) && Instant::now() < saved =>
+        {
+            return Ok(First::Stopped);
+        }
+        Err(fault) => return Err(fault),
+    };
+    let record = record_object(&output);
+    let Some((listed, classes, length)) =
+        signed::first_envelope(&output.stdout).map_err(|error| contract(error, name))?
+    else {
+        if run.args.check != "none" {
+            return Ok(First::Stopped);
+        }
+        return match signed::producer_listing(&record, &output.stdout, &output.stderr)
+            .map_err(|error| contract(error, name))?
+        {
+            Listing::Rejected(status) => {
+                let (status, reason) = listing_rejected(status, &output.stderr, true);
+                Ok(First::Rejected(status, reason))
+            }
+            Listing::Listed(_) => Err(failure(
+                Status::Error,
+                "The first producer call listed goals without its envelope",
+                name,
+            )),
+        };
+    };
+    let tasks = listed.len().max(1);
+    let every = entry.classify
+        && classes.len() == tasks
+        && classes
+            .iter()
+            .all(|(_, class)| *class == super::epr::Class::Epr);
+    let stopped = protocol::normal(&record).map_err(|error| contract(error, name))? == 0
+        && output.stderr == format!("{}\n", FIRST_EVERY_TASK_EPR).as_bytes()
+        && length == output.stdout.len();
+    if every != stopped || (!entry.classify && !classes.is_empty()) {
+        return Err(failure(
+            Status::Error,
+            "The first producer call broke its classification contract",
+            name,
+        ));
+    }
+    // The task's own output keeps the produce stage's certificate limit; the envelope had its own room.
+    let search = (!stopped).then(|| {
+        if (output.stdout.len() - length) as u64 > run.args.max_certificate_bytes {
+            return Err(failure(
+                Status::ResourceOut,
+                "Child stdout/stderr byte limit reached",
+                name,
+            ));
+        }
+        Ok(StageOutput {
+            record: output.record.clone(),
+            stdout: output.stdout[length..].to_vec(),
+            stderr: output.stderr.clone(),
+        })
+    });
+    Ok(First::Called(Box::new(FirstCall {
+        listed,
+        classes,
+        search,
+        started,
+    })))
+}
+
+/// The stderr line of a first call that stopped because every task is EPR (`fang_saturation::first_call`).
+const FIRST_EVERY_TASK_EPR: &str = "first: every task is EPR";
 
 #[allow(clippy::too_many_arguments)]
 fn signed_attempt(
@@ -1249,7 +2281,6 @@ fn signed_attempt(
     listed: &[Item],
     producer: &Path,
     producer_kind: signed::Producer,
-    checker: &Path,
     attempt: u32,
     single_file: bool,
     has_objects: bool,
@@ -1272,7 +2303,14 @@ fn signed_attempt(
             Some(index) => os(["--goal".to_string(), index.to_string()]),
         };
         let mut command = os([producer.as_os_str().to_os_string()]);
-        command.extend(run.search_options());
+        command.extend(run.search_options(
+            &run.root.join(format!("produce-{label}-stats.json")),
+            run.search_lanes(),
+        ));
+        if producer_kind == signed::Producer::CitedBundle && run.args.check == "none" {
+            // Nothing checks the replayed certificate, so premise discovery may use the whole limit.
+            command.push(signed::DISCOVERY_WHOLE_LIMIT.into());
+        }
         command.extend(selection.iter().cloned());
         let stdin = if producer_kind == signed::Producer::NamedSingle {
             Some(source.argument())
@@ -1281,13 +2319,18 @@ fn signed_attempt(
             None
         };
         let produce = format!("produce-{label}");
-        let output = run.stage(
-            &produce,
-            &command,
-            &run.root.join(&produce),
-            stdin,
-            Some(run.args.max_certificate_bytes),
-        )?;
+        // Pass 1 on the first task already ran in the first producer call.
+        let first = if attempt == 1 { run.first.take() } else { None };
+        let output = match first {
+            Some((output, _)) => output?,
+            None => run.search_stage(
+                &produce,
+                &command,
+                &run.root.join(&produce),
+                stdin,
+                Some(run.args.max_certificate_bytes),
+            )?,
+        };
         let outcome = signed::producer_outcome_for(
             &record_object(&output),
             &output.stdout,
@@ -1298,18 +2341,42 @@ fn signed_attempt(
         let mut entry = Object::new();
         entry.set("task", label.as_str());
         entry.set("producer", outcome);
+        if outcome == "saturated" {
+            push_task(run, entry);
+            let mut all: Vec<&Snapshot> = vec![source];
+            all.extend(sealed.iter().filter_map(|entry| entry.3.as_ref()));
+            all.extend(produced.iter());
+            let (status, reason) = saturation_status(run, &all, task.is_some())?;
+            if status != "GaveUp" {
+                return Ok((status, reason));
+            }
+            outcomes.push(Checked::Rejected(status));
+            break;
+        }
         if outcome != "candidate" {
             push_task(run, entry);
             outcomes.push(Checked::Rejected(outcome.to_string()));
             break;
         }
-        let certificate = Snapshot::create(
+        let certificate = run.seal(
             &run.root.join(format!("proof-{label}.fang")),
             &output.stdout,
         )?;
         entry.set("certificate_sha256", certificate.sha256.as_str());
+        let version =
+            signed::certificate_version(&output.stdout).expect("producer contract checked");
+        entry.set("certificate_version", version);
+        if version != 8 && run.has_assumptions() {
+            entry.set("checker", "not run (assumption role requires version 8)");
+            push_task(run, entry);
+            return Err(failure(
+                Status::Inappropriate,
+                "Version-9 splitting is not supported for assumption-role input",
+                &produce,
+            ));
+        }
         if run.args.check == "none" {
-            // The checker listed the goals; no checker runs on the candidate.
+            // In unchecked mode the Rust producer also lists the goals.
             entry.set("checker", "not run (--check none)");
             push_task(run, entry);
             outcomes.push(match task {
@@ -1320,7 +2387,8 @@ fn signed_attempt(
             continue;
         }
         let check_name = format!("check-{label}");
-        let mut command = os([checker.as_os_str().to_os_string()]);
+        let task_checker = run.proof_binary("signed", "checker", "signed_checker", version == 9)?;
+        let mut command = os([task_checker.into_os_string()]);
         command.extend(selection.iter().cloned());
         command.push(certificate.argument().as_os_str().to_os_string());
         command.extend(triples.iter().cloned());
@@ -1374,14 +2442,11 @@ fn signed_attempt(
     all.extend(sealed.iter().filter_map(|entry| entry.3.as_ref()));
     all.extend(produced.iter());
     if (status == "Theorem" || status == "Unsatisfiable") && run.args.check == "none" {
-        run.unchecked(&all)?;
+        run.unchecked(&all, "search")?;
         return Ok((status, NONE_REASON.to_string()));
     }
     if status == "Theorem" || status == "Unsatisfiable" {
-        let mut check = || run.supervisor.check_default();
-        for snapshot in &all {
-            snapshot.verify(&mut check)?;
-        }
+        run.verify_sealed(&all)?;
         if run.args.output == "tstp" {
             signed_documents(
                 run,
@@ -1391,6 +2456,8 @@ fn signed_attempt(
                 &status,
                 single_file,
                 has_objects,
+                producer_kind,
+                triples,
                 &tag,
             )?;
         }
@@ -1427,9 +2494,8 @@ fn push_task(run: &mut Run, entry: Object) {
     }
 }
 
-/// The documents of a signed result, when an installed exporter covers it: one per proved conjecture of a
-/// single file without distinct objects, or the inputs task of such a file when the conjecture exporter has an
-/// inputs mode. Anything else keeps the status and gets one note.
+/// Export every accepted signed task using the producer's certificate format and the sealed inputs.
+/// Older installations retain their single-file scope when no cited exporter is pinned.
 #[allow(clippy::too_many_arguments)]
 fn signed_documents(
     run: &mut Run,
@@ -1439,6 +2505,8 @@ fn signed_documents(
     status: &str,
     single_file: bool,
     has_objects: bool,
+    producer_kind: signed::Producer,
+    triples: &[OsString],
     tag: &str,
 ) -> Result<(), Fault> {
     let name = run.input_name();
@@ -1449,25 +2517,38 @@ fn signed_documents(
         run.manifest.set("export", Value::Object(record));
         run.manifest.set("export_note", note);
     };
-    if !single_file {
+    let cited_exporter = (producer_kind == signed::Producer::CitedBundle)
+        .then(|| run.capability.section_record("tstp", "cited_exporter"))
+        .flatten();
+    if cited_exporter.is_none() && !single_file {
         not_covered(run, SIGNED_TSTP_SCOPE);
         return Ok(());
     }
-    if has_objects {
+    if cited_exporter.is_none() && has_objects {
         not_covered(run, OBJECT_TSTP_SCOPE);
         return Ok(());
     }
     if status == "Theorem" && produced.len() == listed.len() {
-        let exporter = run.binary("tstp", "goal_exporter");
+        let exporter = cited_exporter.as_ref().map_or_else(
+            || run.binary("tstp", "goal_exporter"),
+            |record| record.path.clone(),
+        );
         let mut records = Vec::new();
         for (index, certificate) in produced.iter().enumerate() {
-            let command = os([
-                exporter.clone().into_os_string(),
-                source.argument().as_os_str().to_os_string(),
-                certificate.argument().as_os_str().to_os_string(),
-                index.to_string().into(),
-                name.clone().into(),
-            ]);
+            let split = signed::certificate_version(&read_back(certificate)) == Some(9);
+            let selected = if split {
+                run.proof_binary("tstp", "goal_exporter", "goal_exporter", true)?
+            } else {
+                exporter.clone()
+            };
+            let command = signed_export_command(
+                &selected,
+                source,
+                certificate,
+                Some(index),
+                &name,
+                cited_exporter.as_ref().map(|_| triples),
+            );
             run.export_document(
                 &command,
                 &format!("export-goal-{index}{tag}"),
@@ -1500,15 +2581,24 @@ fn signed_documents(
     }
     if status == "Unsatisfiable"
         && produced.len() == 1
-        && let Some(exporter) = run.capability.section_record("tstp", "inputs_exporter")
+        && let Some(exporter) = cited_exporter
+            .clone()
+            .or_else(|| run.capability.section_record("tstp", "inputs_exporter"))
     {
-        let command = os([
-            exporter.path.into_os_string(),
-            "--inputs".into(),
-            source.argument().as_os_str().to_os_string(),
-            produced[0].argument().as_os_str().to_os_string(),
-            name.clone().into(),
-        ]);
+        let split = signed::certificate_version(&read_back(&produced[0])) == Some(9);
+        let selected = if split {
+            run.proof_binary("tstp", "inputs_exporter", "goal_exporter", true)?
+        } else {
+            exporter.path
+        };
+        let command = signed_export_command(
+            &selected,
+            source,
+            &produced[0],
+            None,
+            &name,
+            cited_exporter.as_ref().map(|_| triples),
+        );
         return run.export_document(
             &command,
             &format!("export-inputs{tag}"),
@@ -1517,6 +2607,37 @@ fn signed_documents(
     }
     not_covered(run, SIGNED_TSTP_SCOPE);
     Ok(())
+}
+
+fn signed_export_command(
+    exporter: &Path,
+    source: &Snapshot,
+    certificate: &Snapshot,
+    goal: Option<usize>,
+    name: &str,
+    triples: Option<&[OsString]>,
+) -> Vec<OsString> {
+    let mut command = vec![exporter.as_os_str().to_os_string()];
+    if let Some(triples) = triples {
+        if let Some(index) = goal {
+            command.extend(os(["--bundle-goal".to_string(), index.to_string()]));
+        } else {
+            command.push("--bundle-inputs".into());
+        }
+        command.push(certificate.argument().as_os_str().to_os_string());
+        command.extend(triples.iter().cloned());
+    } else {
+        if goal.is_none() {
+            command.push("--inputs".into());
+        }
+        command.push(source.argument().as_os_str().to_os_string());
+        command.push(certificate.argument().as_os_str().to_os_string());
+        if let Some(index) = goal {
+            command.push(index.to_string().into());
+        }
+        command.push(name.into());
+    }
+    command
 }
 
 /// The status block: the profile line, the mode line, an optional capability note, the status line and the
@@ -1532,17 +2653,31 @@ pub fn output_bytes(manifest: &Object, status: &str, documents: &[Vec<u8>]) -> V
         .get("check")
         .and_then(Value::as_str)
         .unwrap_or(DEFAULT_CHECK);
-    let chosen = if manifest.get("check_source").and_then(Value::as_str) == Some("default") {
-        "default mode".to_string()
-    } else {
-        format!("--check {check}")
+    let chosen = match manifest.get("check_source").and_then(Value::as_str) {
+        Some("default") => "default mode".to_string(),
+        Some("casc") => "--casc; --check none".to_string(),
+        _ => format!("--check {check}"),
     };
     let model = manifest
         .get("model_check")
         .and_then(|record| record.get("accepted"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let mode = if model {
+    let infinite = manifest
+        .get("infinite_model")
+        .and_then(|record| record.get("outcome"))
+        .and_then(Value::as_str)
+        == Some("accepted");
+    let completion = manifest
+        .get("ueq_completion")
+        .and_then(|record| record.get("outcome"))
+        .and_then(Value::as_str)
+        == Some("accepted");
+    let mode = if infinite {
+        "checked by the compiled Lean infinite-model checker"
+    } else if completion {
+        "checked by the compiled Lean completion checker"
+    } else if model {
         super::models::MODE
     } else {
         mode_text(check)
@@ -1563,6 +2698,12 @@ pub fn output_bytes(manifest: &Object, status: &str, documents: &[Vec<u8>]) -> V
                 .and_then(Value::as_str)
                 .unwrap_or_default()
         ));
+    }
+    if POSITIVE.contains(&status)
+        && let Some(count) = manifest.get("assumption_roles").and_then(Value::as_u64)
+        && count > 0
+    {
+        lines.push(format!("% Fang: {}", signed::assumption_note(count)));
     }
     lines.push(format!("% SZS status {status} for {problem}"));
     let mut output = ascii(&(lines.join("\n") + "\n"));
@@ -1676,4 +2817,29 @@ pub fn limits(args: &Args) -> Limits {
 /// Whether the installed capability names this path for `section`.`name`.
 pub fn installed(capability: &Capability, section: &str, name: &str) -> bool {
     capability::Capability::section_record(capability, section, name).is_some()
+}
+
+#[cfg(test)]
+mod assumption_tests {
+    use super::*;
+
+    #[test]
+    fn positive_status_states_the_assumption_roles() {
+        let mut manifest = Object::new();
+        manifest.set("path", "signed");
+        manifest.set("problem_id", "SYN000");
+        manifest.set("assumption_roles", Value::from(2u64));
+        let text = String::from_utf8(output_bytes(&manifest, "Theorem", &[])).unwrap();
+        assert!(
+            text.contains(
+                "% Fang: Input files contain 2 formulas with the role assumption; selected assumptions are treated as premises\n% SZS status Theorem for SYN000\n"
+            ),
+            "{text}"
+        );
+        let other = String::from_utf8(output_bytes(&manifest, "GaveUp", &[])).unwrap();
+        assert!(!other.contains("assumption"), "{other}");
+        manifest.set("assumption_roles", Value::from(0u64));
+        let none = String::from_utf8(output_bytes(&manifest, "Theorem", &[])).unwrap();
+        assert!(!none.contains("assumption"), "{none}");
+    }
 }

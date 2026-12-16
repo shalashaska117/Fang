@@ -19,6 +19,10 @@ fang-tptp-bundle-v8 = { path = "../tptp-bundle-v8" }
 fang-tptp-coverage-candidate = { path = "../tptp-coverage" }
 fang-tptp-signed-roles = { path = "../tptp-signed-roles" }
 fang-tptp-signed-bundle = { path = "../tptp-signed-bundle" }
+# The EPR classification of the first producer call (`first_call`).
+fang-epr-producer = { path = "../epr-producer" }
+# The streams of the command lines the launcher also runs in process (`fang_models::cli_io`).
+fang-models = { path = "../fang-models" }
 # The role type of the staged `Prepared::origins` field.
 fang-tptp-full-frontend-candidate = { package = "fang-tptp-roles", path = "../tptp-roles" }
 

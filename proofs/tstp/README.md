@@ -1,4 +1,6 @@
-# TSTP text proofs
+# TSTP text proofs for the older CNF profile
+
+For the default 0.1.0 exporters, see the [Lean route table](../../CODEMAP.md) and [output rules](../../docs/USAGE.md#tstp-output).
 
 These Lean 4 proofs cover the actual exporter in
 [`lean/TstpExport.lean`](../../lean/TstpExport.lean) for Fang's supported,
@@ -25,8 +27,7 @@ and hashes the source files, compiles the import graph in a fresh native
 workspace and audits the axioms reported by each module. It includes these
 45 TSTP modules and the ground-FOF text proofs, alongside the independent
 checker suite. `sources.json` records the identities of the TSTP modules.
-The release verification separately checks the exact 62 declarations of the
-three TSTP audit modules. The general suite runner audits the declarations
+The general suite runner audits the declarations
 present in the sources supplied to it.
 
 No historical experiment directory or downloaded theorem-proving library is

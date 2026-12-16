@@ -10,6 +10,7 @@ use fang_hash::{Identity, open_regular, sha256_hex};
 use fang_json::{ParseLimits, Value};
 
 use crate::status::{Failure, Status};
+use crate::trace;
 
 /// What Python raised: a Failure with its own status, an OSError, or a ValueError.
 /// The launcher reports the last two as Error with "Adapter input, installation or I/O failure: ...".
@@ -168,8 +169,17 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Create `path` exclusively, write `data`, sync, make it 0400, and record its identity and SHA-256.
+    /// Create `path` exclusively, write `data`, make it 0400, and record its identity and SHA-256.
+    ///
+    /// The file is not synced to disk. Only this run's children read it, through the page cache, and `verify`
+    /// compares its identity and bytes after them; a host crash ends the run before any status, and no later run
+    /// reads a snapshot it did not create.
     pub fn create(path: &Path, data: &[u8]) -> Result<Snapshot, Fault> {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default();
+        trace::mark_with("snapshot-begin", &name);
         let mut stream = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -177,10 +187,10 @@ impl Snapshot {
             .open(path)
             .map_err(Fault::at(path))?;
         stream.write_all(data)?;
-        stream.sync_all()?;
         drop(stream);
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400))?;
         let identity = Identity::of_path(path)?;
+        trace::mark_with("snapshot-end", &name);
         Ok(Snapshot {
             path: path.to_path_buf(),
             sha256: sha256_hex(data),

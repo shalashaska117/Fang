@@ -2,6 +2,7 @@
    Checked transport from independent numeric syntax into extracted Rust types.
    This converts representations; preprocessing remains the generated Rust code. -/
 import InputScope
+import FangFastSlice
 
 open Aeneas Aeneas.Std
 

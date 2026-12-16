@@ -278,6 +278,44 @@ def goalItems (bundle : RoleBundle) (items : List Coverage.Item) : List (Coverag
     | some (.formula value) => some (item, value)
     | _ => none).filter fun pair => decide (pair.2.role = .conjecture)
 
+/-- Each file's statements as an array, so `roleStatementAtIn` finds a statement by position
+    in constant time where `roleStatementAt` walks the list up to it. -/
+def roleStatementArrays (bundle : RoleBundle) : Array (Array RoleStatement) :=
+  (bundle.map fun file => file.statements.toArray).toArray
+
+def roleStatementAtIn (arrays : Array (Array RoleStatement)) (item : Coverage.Item) : Option RoleStatement := do
+  let file ← arrays[item.1]?
+  file[item.2]?
+
+theorem roleStatementAtIn_eq (bundle : RoleBundle) (item : Coverage.Item) :
+    roleStatementAtIn (roleStatementArrays bundle) item = roleStatementAt bundle item := by
+  simp only [roleStatementAtIn, roleStatementArrays, roleStatementAt, List.getElem?_toArray, List.getElem?_map]
+  cases bundle[item.1]? <;> simp [List.getElem?_toArray]
+
+/-- `entriesOf` with the statement arrays built once. -/
+def entriesOfFast (bundle : RoleBundle) (items : List Coverage.Item) : List Bytes.Entry :=
+  let arrays := roleStatementArrays bundle
+  items.filterMap fun item => match roleStatementAtIn arrays item with
+    | some (.formula value) => some value
+    | _ => none
+
+/-- Compiled code calls `entriesOfFast` for `entriesOf`: equal on every argument. -/
+@[csimp] theorem entriesOf_eq_fast : @entriesOf = @entriesOfFast := by
+  funext bundle items
+  simp only [entriesOfFast, entriesOf, roleStatementAtIn_eq] <;> rfl
+
+/-- `goalItems` with the statement arrays built once. -/
+def goalItemsFast (bundle : RoleBundle) (items : List Coverage.Item) : List (Coverage.Item × Bytes.Entry) :=
+  let arrays := roleStatementArrays bundle
+  (items.filterMap fun item => match roleStatementAtIn arrays item with
+    | some (.formula value) => some (item, value)
+    | _ => none).filter fun pair => decide (pair.2.role = .conjecture)
+
+/-- Compiled code calls `goalItemsFast` for `goalItems`: equal on every argument. -/
+@[csimp] theorem goalItems_eq_fast : @goalItems = @goalItemsFast := by
+  funext bundle items
+  simp only [goalItemsFast, goalItems, roleStatementAtIn_eq] <;> rfl
+
 theorem goalItems_entries (bundle : RoleBundle) (items : List Coverage.Item) :
     (goalItems bundle items).map Prod.snd =
       (entriesOf bundle items).filter fun value => decide (value.role = .conjecture) := by

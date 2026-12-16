@@ -43,7 +43,7 @@ def witness (fuel : Nat) : Parser Equality.Ordered.Witness := do
   let substitution ← CertificateInput.substitution fuel
   pure { sourcePivot, targetLiteral, root, path, reverse := direction == "reverse", substitution }
 
-def nodes : Nat → Nat → Parser (List Equality.Ordered.Step × Nat)
+def nodesWithEqualityFactoring (enabled : Bool) : Nat → Nat → Parser (List Equality.Ordered.Step × Nat)
   | 0, _ => fail "resource-exhaustion: ordered equality certificate node fuel"
   | fuel + 1, nextId => do
     expect "("
@@ -67,6 +67,17 @@ def nodes : Nat → Nat → Parser (List Equality.Ordered.Step × Nat)
           let substitution ← CertificateInput.substitution fuel
           let claimed ← EqualityCertificateInput.clause fuel
           pure (.equalityResolution parent before after left right substitution claimed)
+        else if enabled && kind == "eq-factor" then do
+          let parent ← CertificateInput.parent id
+          let before ← EqualityCertificateInput.clause fuel
+          let after ← EqualityCertificateInput.clause fuel
+          let left ← CertificateInput.term fuel
+          let right ← CertificateInput.term fuel
+          let otherLeft ← CertificateInput.term fuel
+          let otherRight ← CertificateInput.term fuel
+          let substitution ← CertificateInput.substitution fuel
+          let claimed ← EqualityCertificateInput.clause fuel
+          pure (.equalityFactoring parent before after left right otherLeft otherRight substitution claimed)
         else if kind == "factor" then do
           let parent ← CertificateInput.parent id
           let first ← natural
@@ -90,8 +101,12 @@ def nodes : Nat → Nat → Parser (List Equality.Ordered.Step × Nat)
           pure (.paramodulation source target selected claimed)
         else fail "unsupported: ordered equality certificate rule"
       expect ")"
-      let (rest, finalId) ← nodes fuel (nextId + 1)
+      let (rest, finalId) ← nodesWithEqualityFactoring enabled fuel (nextId + 1)
       pure (step :: rest, finalId)
+
+def nodes := nodesWithEqualityFactoring false
+
+def v4Nodes := nodesWithEqualityFactoring true
 
 def certificate (fuel : Nat) : Parser Equality.Ordered.Certificate := do
   expect "("
@@ -119,6 +134,13 @@ def certificateWellFormed (functions predicates : List Nat) (certificate : Equal
         EqualityCertificateInput.clauseWellFormed functions predicates before &&
         EqualityCertificateInput.clauseWellFormed functions predicates after &&
         termWellFormed functions left && termWellFormed functions right &&
+        substitution.all (fun entry => termWellFormed functions entry.2) &&
+        EqualityCertificateInput.clauseWellFormed functions predicates claimed
+    | .equalityFactoring _ before after left right otherLeft otherRight substitution claimed =>
+        EqualityCertificateInput.clauseWellFormed functions predicates before &&
+        EqualityCertificateInput.clauseWellFormed functions predicates after &&
+        termWellFormed functions left && termWellFormed functions right &&
+        termWellFormed functions otherLeft && termWellFormed functions otherRight &&
         substitution.all (fun entry => termWellFormed functions entry.2) &&
         EqualityCertificateInput.clauseWellFormed functions predicates claimed
     | .factor _ _ _ substitution claimed | .resolution _ _ _ _ substitution claimed =>

@@ -125,7 +125,11 @@ fn default_limits_match_the_lean_record() {
     assert_eq!(input.input.max_term_nodes, core.max_input_term_nodes);
     assert_eq!(input.input.max_term_depth, core.max_term_depth);
     assert_eq!(input.max_formula_depth, 64);
-    assert!(literal(RECORD, "def formulaDepthLimit : Nat") <= FORMULA_DEPTH_CEILING);
+    let depth = literal(RECORD, "def formulaDepthLimit : Nat");
+    assert_eq!(depth, FORMULA_DEPTH_CEILING);
+    assert_eq!(core.max_formula_depth, depth);
+    assert_eq!(removal.max_formula_depth, depth);
+    assert_eq!(clausification.max_formula_depth, depth);
     // No counterpart in the record: the parser has no fixed operation cap, since its budget grows
     // with the input and each declaration.
     assert_eq!(input.input.max_operations, usize::MAX);

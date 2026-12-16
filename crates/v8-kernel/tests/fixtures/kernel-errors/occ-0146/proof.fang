@@ -1,0 +1,4 @@
+(fang-proof 8
+  (preprocessing expanded-fof-equality-skolem-distributive-v1)
+  (input 0 0)
+  (final 0))

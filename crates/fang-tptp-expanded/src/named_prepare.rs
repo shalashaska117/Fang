@@ -63,6 +63,9 @@ pub fn prepare_named(input: &[u8], limits: &Limits, threshold: usize) -> Result<
             max_binders: limits.input.max_binders,
         },
         preprocessing: limits.preprocessing,
+        normalized_cnf_width: limits
+            .separate_cnf_width
+            .then_some(limits.max_bridge_literals),
         max_bookkeeping_operations: limits.max_bookkeeping_operations,
         max_generated_name_bytes: limits.max_generated_name_bytes,
     };

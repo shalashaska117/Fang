@@ -8,7 +8,7 @@ pub const NAMING_THRESHOLD: usize = 8;
 pub fn replay_limits() -> Limits {
     let mut limits = Limits {
         max_predicates: 74_339,
-        max_bridge_literals: 256,
+        max_bridge_literals: fang_tptp_signed_roles::BRIDGE_LITERALS,
         ..Limits::default()
     };
     limits.input.input.max_input_bytes = 1_048_576;
@@ -16,22 +16,22 @@ pub fn replay_limits() -> Limits {
     limits.input.input.max_term_nodes = 1_048_576;
     limits.input.max_formula_nodes = 1_048_576;
     limits.input.max_binders = 1_048_576;
-    limits.input.max_formula_depth = 2_984;
-    limits.skolem.core.max_formula_depth = 2_984;
-    limits.skolem.core.max_formula_nodes = 10_000;
+    limits.input.max_formula_depth = 4_096;
+    limits.skolem.core.max_formula_depth = 4_096;
+    limits.skolem.core.max_formula_nodes = 20_000;
     limits.skolem.core.max_term_depth = 64;
     limits.skolem.core.max_input_term_nodes = 100_000;
     limits.skolem.core.max_clauses = 1_000;
     limits.skolem.core.max_literals_per_clause = 256;
     limits.skolem.core.max_literals = 100_000;
-    limits.skolem.core.max_stored_nodes = 7_943_814;
-    limits.skolem.core.max_operations = 16_000_000;
+    limits.skolem.core.max_stored_nodes = 16_000_000;
+    limits.skolem.core.max_operations = 32_000_000;
     limits.skolem.core.max_binders = 10_000;
-    limits.removal.max_formula_depth = 2_984;
+    limits.removal.max_formula_depth = 4_096;
     limits.removal.max_operations = 5_000_000;
     limits.removal.max_output_nodes = 1_000_000;
-    limits.clausification.max_formula_depth = 2_984;
-    limits.clausification.max_formula_nodes = 10_000;
+    limits.clausification.max_formula_depth = 4_096;
+    limits.clausification.max_formula_nodes = 20_000;
     limits.clausification.max_term_depth = 64;
     limits.clausification.max_input_term_nodes = 100_000;
     limits.clausification.max_clauses = 36_045;
@@ -58,6 +58,15 @@ mod tests {
             .parse()
             .expect("record literal")
     }
+    /// The replay proof bound is the record's certificate limit.
+    #[test]
+    fn replay_certificate_bound_is_the_record_limit() {
+        assert_eq!(
+            replay_limits().search.input.max_proof_bytes,
+            CERTIFICATE_BYTES
+        );
+    }
+
     #[test]
     fn final_limits_match_every_record_field() {
         let limits = replay_limits();

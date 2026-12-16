@@ -2,10 +2,6 @@
 //! Hash-consed terms: equal terms have equal identifiers. Function symbols keep their numbers; predicate p is
 //! stored as symbol `functions + p`, so a predicate atom is an ordinary term of the bank.
 
-use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-
 pub type TermId = u32;
 const NONE: u32 = u32::MAX;
 
@@ -24,24 +20,40 @@ struct Node {
     weight: u32,
     /// Height of the tree; a leaf has height 1.
     depth: u32,
-    ground: bool,
-    next: u32,
+    /// One more than the largest variable of the tree, saturating; 0 when the term is ground.
+    vars: u32,
+    /// The interning hash of the head and arguments (`hash_of`).
+    hash: u32,
 }
 
+/// Terms are interned through an open-addressing table of node identifiers. Identifiers are assigned in creation
+/// order, so the table and its hash pick only where a term is looked up, never which identifier it gets.
 #[derive(Default)]
 pub struct Bank {
     nodes: Vec<Node>,
     args: Vec<TermId>,
-    buckets: HashMap<u64, u32>,
+    /// Node identifiers by hash, linear probing, `NONE` when empty; a power of two at most half full.
+    table: Vec<u32>,
     vars: Vec<TermId>,
+    /// Nodes ever interned, compacted ones included (`compact`); the work count reads it, so that a compaction
+    /// does not give back work already done.
+    created: u64,
 }
 
-fn key(head: Head, args: &[TermId]) -> u64 {
-    // DefaultHasher::new uses fixed keys, so identifiers do not depend on the run.
-    let mut hasher = DefaultHasher::new();
-    head.hash(&mut hasher);
-    args.hash(&mut hasher);
-    hasher.finish()
+const MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
+
+fn hash_of(head: Head, args: &[TermId]) -> u32 {
+    let mut hash = match head {
+        Head::Var(variable) => u64::from(variable) << 1,
+        Head::Sym(symbol) => (u64::from(symbol) << 1) | 1,
+    }
+    .wrapping_mul(MULTIPLIER);
+    for &argument in args {
+        hash = (hash.rotate_left(26) ^ u64::from(argument)).wrapping_mul(MULTIPLIER);
+    }
+    hash ^= hash >> 29;
+    hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    (hash >> 32) as u32
 }
 
 impl Bank {
@@ -50,26 +62,41 @@ impl Bank {
     }
 
     fn intern(&mut self, head: Head, args: &[TermId]) -> TermId {
-        let hash = key(head, args);
-        let first = self.buckets.get(&hash).copied().unwrap_or(NONE);
-        let mut at = first;
-        while at != NONE {
-            let node = self.nodes[at as usize];
-            if node.head == head
-                && self.args[node.start as usize..(node.start + node.len) as usize] == *args
+        if (self.nodes.len() + 1) * 2 > self.table.len() {
+            self.grow();
+        }
+        let hash = hash_of(head, args);
+        let mask = self.table.len() - 1;
+        let mut slot = hash as usize & mask;
+        loop {
+            let at = self.table[slot];
+            if at == NONE {
+                break;
+            }
+            let node = &self.nodes[at as usize];
+            if node.hash == hash
+                && node.head == head
+                && node.len as usize == args.len()
+                && self.args[node.start as usize..(node.start + node.len) as usize]
+                    .iter()
+                    .zip(args)
+                    .all(|(a, b)| a == b)
             {
                 return at;
             }
-            at = node.next;
+            slot = (slot + 1) & mask;
         }
         let mut weight: u32 = 1;
         let mut depth = 0;
-        let mut ground = matches!(head, Head::Sym(_));
+        let mut vars = match head {
+            Head::Var(variable) => variable.saturating_add(1),
+            Head::Sym(_) => 0,
+        };
         for &argument in args {
-            let child = self.nodes[argument as usize];
+            let child = &self.nodes[argument as usize];
             weight = weight.saturating_add(child.weight);
             depth = depth.max(child.depth);
-            ground &= child.ground;
+            vars = vars.max(child.vars);
         }
         let start = self.args.len() as u32;
         self.args.extend_from_slice(args);
@@ -80,11 +107,27 @@ impl Bank {
             len: args.len() as u32,
             weight,
             depth: depth + 1,
-            ground,
-            next: first,
+            vars,
+            hash,
         });
-        self.buckets.insert(hash, id);
+        self.table[slot] = id;
+        self.created += 1;
         id
+    }
+
+    /// Doubles the table and places every node again by its stored hash.
+    fn grow(&mut self) {
+        let size = (self.table.len() * 2).max(1024);
+        self.table.clear();
+        self.table.resize(size, NONE);
+        let mask = size - 1;
+        for (id, node) in self.nodes.iter().enumerate() {
+            let mut slot = node.hash as usize & mask;
+            while self.table[slot] != NONE {
+                slot = (slot + 1) & mask;
+            }
+            self.table[slot] = id as u32;
+        }
     }
 
     pub fn var(&mut self, variable: u32) -> TermId {
@@ -126,7 +169,13 @@ impl Bank {
     }
 
     pub fn ground(&self, term: TermId) -> bool {
-        self.nodes[term as usize].ground
+        self.nodes[term as usize].vars == 0
+    }
+
+    /// One more than the largest variable of `term`, 0 when it is ground; saturating, so a term whose largest variable
+    /// is `u32::MAX` also gives `u32::MAX`.
+    pub fn var_bound(&self, term: TermId) -> u32 {
+        self.nodes[term as usize].vars
     }
 
     pub fn as_var(&self, term: TermId) -> Option<u32> {
@@ -144,9 +193,85 @@ impl Bank {
         self.nodes.is_empty()
     }
 
+    /// Nodes ever interned: `len` until a compaction, and never less afterwards.
+    pub fn created(&self) -> u64 {
+        self.created
+    }
+
+    /// Keep the nodes marked in `live`, every variable node and every subterm of a kept node, in their order, and drop
+    /// the others. Returns the new identifier of each old one, `u32::MAX` for a dropped node. Identifiers keep their
+    /// relative order, so a comparison of two kept identifiers answers as before, and a kept term is the same term
+    /// under its new one.
+    pub fn compact(&mut self, live: &mut [bool]) -> Vec<TermId> {
+        let count = self.nodes.len();
+        for &variable in &self.vars {
+            if variable != NONE {
+                live[variable as usize] = true;
+            }
+        }
+        // Arguments are interned before their term, so one pass from the last node marks every subterm.
+        for id in (0..count).rev() {
+            if live[id] {
+                let node = self.nodes[id];
+                for &argument in &self.args[node.start as usize..(node.start + node.len) as usize] {
+                    live[argument as usize] = true;
+                }
+            }
+        }
+        let mut map = vec![NONE; count];
+        let (mut kept, mut kept_args) = (0usize, 0usize);
+        for id in 0..count {
+            if !live[id] {
+                continue;
+            }
+            let mut node = self.nodes[id];
+            // Kept arguments move down to `kept_args`, never above where they are read.
+            for offset in 0..node.len as usize {
+                let argument = self.args[node.start as usize + offset];
+                self.args[kept_args + offset] = map[argument as usize];
+            }
+            node.start = kept_args as u32;
+            node.hash = hash_of(
+                node.head,
+                &self.args[kept_args..kept_args + node.len as usize],
+            );
+            kept_args += node.len as usize;
+            self.nodes[kept] = node;
+            map[id] = kept as u32;
+            kept += 1;
+        }
+        self.nodes.truncate(kept);
+        self.args.truncate(kept_args);
+        self.nodes.shrink_to_fit();
+        self.args.shrink_to_fit();
+        let mut size = 1024;
+        while (kept + 1) * 2 > size {
+            size *= 2;
+        }
+        // A table of the same size is cleared in place; otherwise the old one goes before the new one is built.
+        if size == self.table.len() {
+            self.table.fill(NONE);
+        } else {
+            self.table = Vec::new();
+            self.table = vec![NONE; size];
+        }
+        let mask = size - 1;
+        for (id, node) in self.nodes.iter().enumerate() {
+            let mut slot = node.hash as usize & mask;
+            while self.table[slot] != NONE {
+                slot = (slot + 1) & mask;
+            }
+            self.table[slot] = id as u32;
+        }
+        for variable in self.vars.iter_mut().filter(|variable| **variable != NONE) {
+            *variable = map[*variable as usize];
+        }
+        map
+    }
+
     /// Whether `variable` occurs in `term`.
     pub fn contains_var(&self, term: TermId, variable: u32) -> bool {
-        if self.ground(term) {
+        if variable >= self.var_bound(term) && self.var_bound(term) != u32::MAX {
             return false;
         }
         match self.head(term) {
@@ -208,3 +333,7 @@ impl Bank {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "shared_term_tests.rs"]
+mod shared_term_tests;

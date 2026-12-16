@@ -295,7 +295,7 @@ fn source_spans_names_arities_and_equality_reservation_survive() {
 #[test]
 fn remaining_language_boundaries_reject_explicitly() {
     for text in [
-        "fof(a,assumption,p).",
+        "fof(a,plain,p).",
         "fof(a,axiom,$less(1,2)).",
         "include('x.p').",
     ] {

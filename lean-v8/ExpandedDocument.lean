@@ -6,6 +6,7 @@ import ExpandedDerivation
 import ExpandedFastCertificate
 import ExpandedLinearCertificate
 import SourceRow
+import FangFastNodup
 
 namespace Fang.QuantifiedEqualityTstp.Expanded
 open Fang.TptpCandidate Fang.TptpCandidate.FullFof Fang.TptpCandidate.FullFof.Integration TstpText
@@ -142,6 +143,18 @@ def documentOf (output : Output) (functions : List Frontend.Symbol) (file groupL
   if decide (documentNames ((originals output).map Declaration.name) groupLabel labels).Nodup then
     assemble output functions file groupLabel labels
   else .error "export-error: document names are not distinct"
+
+/-- `documentOf` with the distinct-names test made by `FangFastNodup.nodupNames`. -/
+def documentOfFast (output : Output) (functions : List Frontend.Symbol) (file groupLabel : String)
+    (labels : List String) : Except String String :=
+  if FangFastNodup.nodupNames (documentNames ((originals output).map Declaration.name) groupLabel labels) then
+    assemble output functions file groupLabel labels
+  else .error "export-error: document names are not distinct"
+
+/-- Compiled code calls `documentOfFast` for `documentOf`: equal on every argument. -/
+@[csimp] theorem documentOf_eq_fast : @documentOf = @documentOfFast := by
+  funext output functions file groupLabel labels
+  simp only [documentOf, documentOfFast, FangFastNodup.ite_nodupNames_decide]
 
 def document (bytes : List UInt8) (maximumBytes : Nat) (proof : String) (limits : FangOriginalReplay.Limits)
     (maximumPredicates maximumLiterals : Aeneas.Std.Usize) (functions : List Frontend.Symbol)
@@ -328,6 +341,37 @@ def freshPrefix (taken : List String) (head tail : String) : String :=
   let candidates := (List.range (taken.length + 1)).map fun count => head ++ "".pushn '_' count ++ tail
   (candidates.find? fun candidate =>
     taken.all fun spelling => !candidate.toList.isPrefixOf spelling.toList).getD head
+
+def freshPrefixCandidate (head tail : String) (count : Nat) : String :=
+  head ++ "".pushn '_' count ++ tail
+
+/-- The first of `fuel` candidates from `count` on that prefixes no taken spelling.
+    Candidates are built one at a time, where `freshPrefix` builds all
+    `taken.length + 1` of them, up to `taken.length` underscores long, first. -/
+def freshPrefixFrom (taken : List String) (head tail : String) : Nat → Nat → Option String
+  | _, 0 => none
+  | count, fuel + 1 =>
+    if taken.all (fun spelling => !(freshPrefixCandidate head tail count).toList.isPrefixOf spelling.toList) then
+      some (freshPrefixCandidate head tail count)
+    else freshPrefixFrom taken head tail (count + 1) fuel
+
+def freshPrefixFast (taken : List String) (head tail : String) : String :=
+  (freshPrefixFrom taken head tail 0 (taken.length + 1)).getD head
+
+theorem freshPrefixFrom_eq (taken : List String) (head tail : String) :
+    ∀ fuel count, freshPrefixFrom taken head tail count fuel =
+      ((List.range' count fuel).map (freshPrefixCandidate head tail)).find? fun candidate =>
+        taken.all fun spelling => !candidate.toList.isPrefixOf spelling.toList
+  | 0, _ => rfl
+  | fuel + 1, count => by
+    rw [List.range'_succ, List.map_cons, List.find?_cons, freshPrefixFrom, freshPrefixFrom_eq taken head tail fuel]
+    cases taken.all (fun spelling => !(freshPrefixCandidate head tail count).toList.isPrefixOf spelling.toList) <;> rfl
+
+/-- Compiled code calls `freshPrefixFast` for `freshPrefix`: equal on every argument. -/
+@[csimp] theorem freshPrefix_eq_fast : @freshPrefix = @freshPrefixFast := by
+  funext taken head tail
+  rw [freshPrefix, freshPrefixFast, freshPrefixFrom_eq, List.range_eq_range']
+  rfl
 
 /-- The original function table, then fresh names for the symbols added by preprocessing. -/
 def exportFunctions (output : Output) : List Frontend.Symbol :=

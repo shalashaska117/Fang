@@ -544,7 +544,7 @@ structure Row where
 
 /-- When a table is written cell by cell. The theorems hold for every value. -/
 structure Layout where
-  /-- Tables with at most this many cells, and tables with at most this many exceptions, are written in full. -/
+  /-- Dense tables up to this size and exception lists up to this length fit the layout. -/
   cells : Nat
   /-- Larger tables are not enumerated. -/
   enumeration : Nat
@@ -603,20 +603,31 @@ def functionRows (layout : Layout) (model : FiniteModel) (names : List String) (
     else if (model.size + 1) ^ arity ≤ layout.dense then .ok (functionDense model names symbol arity label)
     else .error "resource.export.table"
 
+/-- A predicate with many arguments can take most of the document even when it is constant.
+    For tables that already fit the dense layout, try a default only above 256 cells and when
+    enumeration is allowed. Each exception prints both a ground atom and a tuple of equalities. -/
+def tryPredicateDefault (layout : Layout) (size : Nat) : Bool :=
+  decide (256 < size ∧ size ≤ layout.cells ∧ size ≤ layout.enumeration)
+
+def usePredicateDefault (layout : Layout) (size exceptions : Nat) : Bool :=
+  if size ≤ layout.cells then decide (8 * exceptions ≤ size)
+  else decide (exceptions ≤ layout.cells)
+
 def predicateRows (layout : Layout) (model : FiniteModel) (names : List String) (symbol : String) (arity : Nat)
     (label : String) : Except String (List Row) :=
-  if (model.size + 1) ^ arity ≤ layout.cells then .ok (predicateDense model names symbol arity label)
+  if decide ((model.size + 1) ^ arity ≤ layout.cells) && !tryPredicateDefault layout ((model.size + 1) ^ arity)
+    then .ok (predicateDense model names symbol arity label)
   else if (model.size + 1) ^ arity > layout.enumeration then .error "resource.export.table"
   else
     let value := tableDefault 2 model.predicates[(symbol, arity)]? != 0
     let exceptions := tuples model (fun cells => (model.named names).predicate symbol cells != value) arity []
-    if exceptions.length ≤ layout.cells then
+    if usePredicateDefault layout ((model.size + 1) ^ arity) exceptions.length then
       .ok ((match exceptions with
           | [] => []
           | _ :: _ => [⟨label, "fi_predicates", treeOf .conj .truth (exceptions.map (predicateCell model names symbol))⟩]) ++
         [⟨label ++ "_default", "fi_predicates",
           defaultFormula names (variablesFor arity) (predicateFallback symbol arity value) exceptions⟩])
-    else if (model.size + 1) ^ arity ≤ layout.dense then .ok (predicateDense model names symbol arity label)
+    else if (model.size + 1) ^ arity ≤ max layout.cells layout.dense then .ok (predicateDense model names symbol arity label)
     else .error "resource.export.table"
 
 def symbolRows (make : String → Nat → String → Except String (List Row)) (kind : String) :

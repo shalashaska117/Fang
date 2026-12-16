@@ -205,6 +205,7 @@ pub fn prepare(input: &[u8], limits: &Limits) -> Result<Prepared, Error> {
             max_binders: limits.input.max_binders,
         },
         preprocessing: limits.preprocessing,
+        normalized_cnf_width: None,
         max_bookkeeping_operations: limits.max_bookkeeping_operations,
         max_generated_name_bytes: limits.max_generated_name_bytes,
     };

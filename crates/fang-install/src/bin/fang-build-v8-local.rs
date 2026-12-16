@@ -7,7 +7,7 @@ use fang_install::v8_install::{self, Options};
 
 const USAGE: &str = "[--root ROOT] --out OUT [--cargo CARGO] --lean-toolchain LEAN_TOOLCHAIN \
 (--lean-build LEAN_BUILD | --backend BACKEND | --packages PACKAGES) [--aeneas-checkout AENEAS_CHECKOUT] [--lean-work LEAN_WORK] \
-[--older OLDER]";
+[--older OLDER] [--epr-kernel PROTECTED_DESCRIPTION --epr-kernel-sha256 SHA256]";
 
 fn options(arguments: &[String]) -> Result<Options, String> {
     let parsed = Arguments::parse(
@@ -23,11 +23,16 @@ fn options(arguments: &[String]) -> Result<Options, String> {
             "aeneas-checkout",
             "lean-work",
             "older",
+            "epr-kernel",
+            "epr-kernel-sha256",
         ],
         &[],
     )?;
     if let Some(extra) = parsed.positional.first() {
         return Err(format!("unrecognized arguments: {extra}"));
+    }
+    if parsed.value("epr-kernel").is_some() != parsed.value("epr-kernel-sha256").is_some() {
+        return Err("--epr-kernel and --epr-kernel-sha256 must be supplied together".into());
     }
     fang_install::missing(&parsed, &["out", "lean-toolchain"])?;
     let sources: Vec<&str> = ["lean-build", "backend", "packages"]
@@ -49,6 +54,8 @@ fn options(arguments: &[String]) -> Result<Options, String> {
         }
     }
     Ok(Options {
+        epr_kernel: parsed.path("epr-kernel"),
+        epr_kernel_sha256: parsed.value("epr-kernel-sha256").map(str::to_owned),
         root: parsed.path("root").unwrap_or_else(|| ".".into()),
         out: parsed.path("out").expect("required"),
         cargo: parsed.value("cargo").unwrap_or("cargo").to_string(),

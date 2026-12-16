@@ -1,0 +1,14 @@
+[package]
+name = "fang-ueq-completion"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+license = "BSD-3-Clause"
+
+[dependencies]
+fang-models = { path = "../fang-models" }
+fang-tptp-coverage-candidate = { path = "../tptp-coverage" }
+
+[lints.rust]
+unsafe_code = "forbid"

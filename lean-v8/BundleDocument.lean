@@ -49,6 +49,24 @@ def bundleDocumentOf (files : List (Key × List UInt8)) (maximumBytes : Nat) (ou
         bundleAssemble output bundle items stem functions groupLabel labels
       else .error "export-error: document names are not distinct"
 
+/-- `bundleDocumentOf` with the distinct-names test made by `FangFastNodup.nodupNames`. -/
+def bundleDocumentOfFast (files : List (Key × List UInt8)) (maximumBytes : Nat) (output : Output) (stem : String)
+    (functions : List Frontend.Symbol) (groupLabel : String) (labels : List String) : Except String String :=
+  match Coverage.FramerV2.frameBundleFast files maximumBytes with
+  | .error _ => .error "export-error: the bundle does not frame"
+  | .ok bundle =>
+    match expand bundle bundleFuel with
+    | .error _ => .error "export-error: the bundle does not expand"
+    | .ok items =>
+      if FangFastNodup.nodupNames (documentNames ((declarationsOf bundle items).map Declaration.name) groupLabel labels) then
+        bundleAssemble output bundle items stem functions groupLabel labels
+      else .error "export-error: document names are not distinct"
+
+/-- Compiled code calls `bundleDocumentOfFast` for `bundleDocumentOf`: equal on every argument. -/
+@[csimp] theorem bundleDocumentOf_eq_fast : @bundleDocumentOf = @bundleDocumentOfFast := by
+  funext files maximumBytes output stem functions groupLabel labels
+  simp only [bundleDocumentOf, bundleDocumentOfFast, FangFastNodup.ite_nodupNames_decide]
+
 def bundleDocument (files : List (Key × List UInt8)) (maximumBytes : Nat) (proof : String)
     (limits : FangOriginalReplay.Limits) (maximumPredicates maximumLiterals : Usize) (stem : String)
     (functions : List Frontend.Symbol) (groupLabel : String) (labels : List String) : Except String String :=

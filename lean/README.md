@@ -1,4 +1,6 @@
-# Independent certificate checker
+# Checker for the older profiles
+
+This directory contains the optional `cnf` and `ground-fof` profiles. The default [Fang 0.1.0 build](../docs/USAGE.md#build) uses [lean-v8](../lean-v8/) and its pinned backend packages.
 
 This project uses Lean 4.35.0 and its standard library. It does not depend on the
 Aeneas backend or Mathlib. The theorems describe the independent certificate
@@ -38,9 +40,7 @@ address space before using resident memory.
 
 All project modules are included, including examples, tests, and CLI entrypoints.
 Compiling an IO entrypoint does not run its native IO regressions. A compiled
-`#eval` check is separate from a kernel-checked theorem. The source-byte witness
-corpus and native checker regressions have their own retained runs under
-`evidence/prototype`.
+`#eval` check is separate from a kernel-checked theorem. Native checker regressions run separately.
 
 `FrontendFuel` proves that increasing fuel preserves each successful parser
 result and its complete final state. `FrontendConsumption` proves token-count

@@ -354,6 +354,26 @@ def goalDocumentOf (output : GoalOutput) (values : List Roles.Bytes.Entry) (file
     Expanded.capText (String.join (rows.map (· ++ "\n")) ++ negated ++ "\n" ++ group ++ String.join rowTexts)
   else .error "export-error: document names are not distinct"
 
+/-- `goalDocumentOf` with the distinct-names test made by `FangFastNodup.nodupNames`. -/
+def goalDocumentOfFast (output : GoalOutput) (values : List Roles.Bytes.Entry) (file : String)
+    (functions : List Frontend.Symbol) (negatedLabel groupLabel : String) (labels : List String) :
+    Except String String := do
+  let names ← Expanded.attach (expandedOutput output) functions
+  if FangFastNodup.nodupNames
+      (GoalRows.goalNames (values.map (fun entry => entry.original.name)) negatedLabel groupLabel labels) then
+    let rows ← values.mapM (GoalRows.entryRow file)
+    let negated ← GoalRows.negatedRow negatedLabel output.prepared.goal.metadata output.prepared.goal.original
+    let parents ← (groupParents values negatedLabel).mapM Expanded.parentText
+    let group ← Expanded.sapRow names output.prepared.replay.problem groupLabel parents
+    let rowTexts ← Rows.render names groupLabel labels (Expanded.rows (expandedOutput output))
+    Expanded.capText (String.join (rows.map (· ++ "\n")) ++ negated ++ "\n" ++ group ++ String.join rowTexts)
+  else .error "export-error: document names are not distinct"
+
+/-- Compiled code calls `goalDocumentOfFast` for `goalDocumentOf`: equal on every argument. -/
+@[csimp] theorem goalDocumentOf_eq_fast : @goalDocumentOf = @goalDocumentOfFast := by
+  funext output values file functions negatedLabel groupLabel labels
+  simp only [goalDocumentOf, goalDocumentOfFast, FangFastNodup.ite_nodupNames]
+
 def goalDocument (bytes : List UInt8) (maximumBytes index : Nat) (proof : String)
     (limits : FangOriginalReplay.Limits) (maximumPredicates maximumLiterals : Aeneas.Std.Usize) (file : String)
     (functions : List Frontend.Symbol) (negatedLabel groupLabel : String) (labels : List String) :

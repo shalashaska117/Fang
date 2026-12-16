@@ -37,6 +37,15 @@ theorem step_local {problem : Equality.Problem} {checked : List Equality.Clause}
       exact inferUnary_sound model premise claimed output _
         (parents parent (by simp [Ordered.Step.parents]) premise (fetch_exact _ _ _ _ parentResult))
         (requireClaim_exact _ _ _ accepted).1
+  | equalityFactoring parent before after left right otherLeft otherRight substitution claimed =>
+    simp only [Ordered.checkStep, Equality.checkStep] at accepted
+    cases parentResult : fetch checked parent (.parentIndex parent) with
+    | error error => simp [parentResult, bind, Except.bind] at accepted
+    | ok premise =>
+      simp only [parentResult, bind, Except.bind] at accepted
+      exact inferUnary_sound model premise claimed output _
+        (parents parent (by simp [Ordered.Step.parents]) premise (fetch_exact _ _ _ _ parentResult))
+        (requireClaim_exact _ _ _ accepted).1
   | resolution left leftPosition right rightPosition substitution claimed =>
     simp only [Ordered.checkStep, Equality.checkStep] at accepted
     cases leftResult : fetch checked left (.parentIndex left) with

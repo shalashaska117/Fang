@@ -10,6 +10,17 @@ set_option maxRecDepth 100000
 set_option cbv.maxSteps 20000000
 set_option maxHeartbeats 2000000
 
+/-- A sparse medium table can use a default. Dense tables keep their original form, and
+    the exception bound still applies above the dense threshold. -/
+theorem predicate_layout_boundaries :
+    tryPredicateDefault defaultLayout 256 = false ∧
+    tryPredicateDefault defaultLayout 4096 = true ∧
+    tryPredicateDefault { defaultLayout with enumeration := 256 } 512 = false ∧
+    usePredicateDefault defaultLayout 4096 512 = true ∧
+    usePredicateDefault defaultLayout 4096 513 = false ∧
+    usePredicateDefault defaultLayout 8192 4096 = true ∧
+    usePredicateDefault defaultLayout 8192 4097 = false := by decide
+
 def someInput : String := "fof(a,axiom,? [X] : q(X))."
 def someModel : String := "fang-model 1\ndomain 2\npredicate 71 1 dense 0 1\nend\n"
 

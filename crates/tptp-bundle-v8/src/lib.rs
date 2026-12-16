@@ -48,14 +48,14 @@ pub fn object_names(expanded: &Expanded) -> Vec<String> {
 }
 
 /// Copy formula bytes, replacing each distinct object by its fresh name.
-/// Comments and quoted atoms are copied unchanged.
+/// Comments and quoted atoms are copied unchanged. A `%` comment ends at CR or LF, as in the Lean lexer.
 fn body_text(bytes: &[u8], contents: &[String], names: &[String]) -> Result<String, Error> {
     let mut output = Vec::with_capacity(bytes.len());
     let mut position = 0;
     while position < bytes.len() {
         let byte = bytes[position];
         if byte == b'%' {
-            while position < bytes.len() && bytes[position] != b'\n' {
+            while position < bytes.len() && !matches!(bytes[position], b'\n' | b'\r') {
                 output.push(bytes[position]);
                 position += 1;
             }
@@ -197,4 +197,21 @@ pub fn produce_bundle(
         flat,
         produced,
     })
+}
+
+#[cfg(test)]
+mod comment_tests {
+    use super::body_text;
+
+    #[test]
+    fn a_percent_comment_ends_at_carriage_return() {
+        // As in the Lean lexer: the object after the CR is formula text, not comment.
+        let text = body_text(
+            b"p(\"a\") % \"b\"\r| q(\"a\")",
+            &["a".to_owned()],
+            &["obj0".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(text, "p(obj0) % \"b\"\r| q(obj0)");
+    }
 }

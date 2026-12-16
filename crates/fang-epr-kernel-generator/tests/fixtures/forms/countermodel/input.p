@@ -1,0 +1,1 @@
+fof(a,axiom,p(a)).fof(g,conjecture,![X]:p(X)).

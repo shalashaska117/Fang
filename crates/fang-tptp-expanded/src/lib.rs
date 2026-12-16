@@ -27,10 +27,22 @@ pub struct Limits {
     pub max_predicates: usize,
     /// Per source CNF clause and per final decoded clause.
     pub max_bridge_literals: usize,
+    /// Use the bridge bound after CNF deduplication, independently of FOF distribution.
+    pub separate_cnf_width: bool,
     /// Table positions, metadata bytes, declarations, output clauses/literals.
     /// These structural credits are not native instructions or allocation bytes.
     pub max_adapter_operations: usize,
     pub search: fang_equality_search::Limits,
+}
+
+impl Limits {
+    /// Align all CNF consumers without widening the FOF clausifier.
+    pub fn use_bridge_width(&mut self, width: usize) {
+        self.max_bridge_literals = width;
+        self.separate_cnf_width = true;
+        self.search.input.max_literals = width;
+        self.search.reconstruction.max_literals = width;
+    }
 }
 
 impl Default for Limits {
@@ -43,6 +55,7 @@ impl Default for Limits {
             max_generated_name_bytes: defaults.max_generated_name_bytes,
             max_predicates: 100_000,
             max_bridge_literals: 256,
+            separate_cnf_width: false,
             max_adapter_operations: 5_000_000,
             search: Default::default(),
         }
@@ -238,6 +251,9 @@ pub fn prepare(input: &[u8], limits: &Limits) -> Result<Prepared, Error> {
             max_binders: limits.input.max_binders,
         },
         preprocessing: limits.preprocessing,
+        normalized_cnf_width: limits
+            .separate_cnf_width
+            .then_some(limits.max_bridge_literals),
         max_bookkeeping_operations: limits.max_bookkeeping_operations,
         max_generated_name_bytes: limits.max_generated_name_bytes,
     };

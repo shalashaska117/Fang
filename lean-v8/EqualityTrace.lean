@@ -5,35 +5,53 @@ import EqualityOriginalCertificate
 namespace Fang.QuantifiedEqualityTstp
 open Equality
 
-/-- The same checker call and endpoint guards as Ordered.check, with its
-    checked clauses retained for later proof output. No rule is reimplemented. -/
-def retain (problem : Equality.Problem) (certificate : Ordered.Certificate) :
+/-- List reference for `retain`: the list step checker `Ordered.checkSteps` and the
+    endpoint guards of Ordered.check, with the checked clauses retained. Not run by the
+    exporters; `retain_eq_list` proves `retain` equal to it. -/
+def retainList (problem : Equality.Problem) (certificate : Ordered.Certificate) :
     Except TraceError (List Equality.Clause) := do
   let checked ← Ordered.checkSteps problem [] certificate.steps
   if certificate.final + 1 = checked.length then
     if checked[certificate.final]? = some [] then .ok checked else .error .finalNotEmpty
   else .error .finalIndex
 
+/-- The checked clauses retained for proof output. Replays the steps with the array
+    store `Ordered.arraySteps` and applies the endpoint guards of Ordered.check. Equal to
+    `retainList`, errors included, by `retain_eq_list`. No rule is reimplemented. -/
+def retain (problem : Equality.Problem) (certificate : Ordered.Certificate) :
+    Except TraceError (List Equality.Clause) := do
+  let checked ← (Ordered.arraySteps problem.toArray #[] certificate.steps).map Array.toList
+  if certificate.final + 1 = checked.length then
+    if checked[certificate.final]? = some [] then .ok checked else .error .finalNotEmpty
+  else .error .finalIndex
+
+theorem retain_eq_list (problem : Equality.Problem) (certificate : Ordered.Certificate) :
+    retain problem certificate = retainList problem certificate := by
+  unfold retain retainList
+  rw [Ordered.arraySteps_eq_list]
+
 theorem retain_erases (problem : Equality.Problem) (certificate : Ordered.Certificate) :
     (retain problem certificate).map (fun _ => ()) = Ordered.check problem certificate := by
+  rw [retain_eq_list, Ordered.check_eq_list]
   cases checked : Ordered.checkSteps problem [] certificate.steps with
-  | error reason => simp [retain, Ordered.check, checked, Except.map, Bind.bind, Except.bind]
+  | error reason => simp [retainList, Ordered.checkList, checked, Except.map, Bind.bind, Except.bind]
   | ok clauses =>
     by_cases last : certificate.final + 1 = clauses.length
     · by_cases empty : clauses[certificate.final]? = some []
-      · simp [retain, Ordered.check, checked, last, empty, Except.map, Bind.bind, Except.bind]
-      · simp [retain, Ordered.check, checked, last, empty, Except.map, Bind.bind, Except.bind]
-    · simp [retain, Ordered.check, checked, last, Except.map, Bind.bind, Except.bind]
+      · simp [retainList, Ordered.checkList, checked, last, empty, Except.map, Bind.bind, Except.bind]
+      · simp [retainList, Ordered.checkList, checked, last, empty, Except.map, Bind.bind, Except.bind]
+    · simp [retainList, Ordered.checkList, checked, last, Except.map, Bind.bind, Except.bind]
 
 theorem retain_witness {problem certificate clauses}
     (success : retain problem certificate = .ok clauses) :
     Ordered.checkSteps problem [] certificate.steps = .ok clauses ∧
       clauses.length = certificate.steps.length ∧
       certificate.final + 1 = clauses.length ∧ clauses[certificate.final]? = some [] := by
+  rw [retain_eq_list] at success
   cases checked : Ordered.checkSteps problem [] certificate.steps with
-  | error reason => simp [retain, checked, Bind.bind, Except.bind] at success
+  | error reason => simp [retainList, checked, Bind.bind, Except.bind] at success
   | ok result =>
-    simp only [retain, checked, Bind.bind, Except.bind] at success
+    simp only [retainList, checked, Bind.bind, Except.bind] at success
     split at success
     next last =>
       split at success
@@ -140,3 +158,5 @@ theorem build_original_unsat {input proof limits maximumPredicates maximumLitera
 #print axioms Fang.QuantifiedEqualityTstp.build_original_unsat
 
 end Fang.QuantifiedEqualityTstp
+
+#print axioms Fang.QuantifiedEqualityTstp.retain_eq_list

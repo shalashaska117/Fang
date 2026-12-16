@@ -106,6 +106,110 @@ def walk (bundle : Bundle) (recurse : List Nat → Nat → Except Failure (List 
           | .error failure => .error failure
           | .ok kept => walk bundle recurse stack index key (position + 1) rest (addNew output kept)
 
+/-! `walk` with a hash set of the items already in the output. `step` tests membership in
+    the output list and appends to it, so a file's walk costs its items squared. The set is
+    only queried for membership; the output order comes from the array alone. -/
+
+/-- `addNew` onto an array holding exactly the members of `seen`. -/
+def addNewOnto (seen : Std.HashSet Item) (output : Array Item) : List Item → Std.HashSet Item × Array Item
+  | [] => (seen, output)
+  | item :: rest =>
+    if seen.contains item then addNewOnto seen output rest
+    else addNewOnto (seen.insert item) (output.push item) rest
+
+/-- `seen` holds exactly the items of `output`. -/
+def Tracks (seen : Std.HashSet Item) (output : Array Item) : Prop :=
+  ∀ item, seen.contains item = true ↔ item ∈ output.toList
+
+theorem addNewOnto_eq : ∀ (items : List Item) (seen : Std.HashSet Item) (output : Array Item),
+    Tracks seen output →
+      Tracks (addNewOnto seen output items).1 (addNewOnto seen output items).2 ∧
+        (addNewOnto seen output items).2.toList = addNew output.toList items
+  | [], _, _, same => ⟨same, rfl⟩
+  | item :: rest, seen, output, same => by
+    by_cases present : item ∈ output.toList
+    · have found : seen.contains item = true := (same item).mpr present
+      simp only [addNewOnto, found, ↓reduceIte, addNew, List.foldl_cons, step, present]
+      exact addNewOnto_eq rest seen output same
+    · have missing : seen.contains item = false := by
+        cases value : seen.contains item
+        · rfl
+        · exact absurd ((same item).mp value) present
+      simp only [addNewOnto, missing, Bool.false_eq_true, ↓reduceIte, addNew, List.foldl_cons, step, present]
+      rw [← Array.toList_push]
+      apply addNewOnto_eq rest
+      intro other
+      rw [Std.HashSet.contains_insert, Array.toList_push, List.mem_append, List.mem_singleton,
+        Bool.or_eq_true, beq_iff_eq, same other]
+      exact ⟨fun h => h.elim (fun e => Or.inr e.symm) Or.inl, fun h => h.elim Or.inr (fun e => Or.inl e.symm)⟩
+
+def walkOnto (bundle : Bundle) (recurse : List Nat → Nat → Except Failure (List Item))
+    (stack : List Nat) (index : Nat) (key : Key) :
+    Nat → List Statement → Std.HashSet Item → Array Item → Except Failure (Array Item)
+  | _, [], _, output => .ok output
+  | position, .formula _ :: rest, seen, output =>
+    let next := addNewOnto seen output [(index, position)]
+    walkOnto bundle recurse stack index key (position + 1) rest next.1 next.2
+  | position, .directive parts selection :: rest, seen, output =>
+    match resolve bundle key parts with
+    | none => .error .missing
+    | some child =>
+      if child ∈ stack then .error .cycle
+      else match recurse (child :: stack) child with
+        | .error failure => .error failure
+        | .ok items => match select bundle selection items with
+          | .error failure => .error failure
+          | .ok kept =>
+            let next := addNewOnto seen output kept
+            walkOnto bundle recurse stack index key (position + 1) rest next.1 next.2
+
+def walkFast (bundle : Bundle) (recurse : List Nat → Nat → Except Failure (List Item))
+    (stack : List Nat) (index : Nat) (key : Key) (position : Nat) (statements : List Statement)
+    (output : List Item) : Except Failure (List Item) :=
+  (walkOnto bundle recurse stack index key position statements (Std.HashSet.ofList output) output.toArray).map
+    Array.toList
+
+theorem walkOnto_eq (bundle : Bundle) (recurse : List Nat → Nat → Except Failure (List Item))
+    (stack : List Nat) (index : Nat) (key : Key) :
+    ∀ (statements : List Statement) (position : Nat) (seen : Std.HashSet Item) (output : Array Item),
+      Tracks seen output →
+        (walkOnto bundle recurse stack index key position statements seen output).map Array.toList =
+          walk bundle recurse stack index key position statements output.toList
+  | [], _, _, _, _ => rfl
+  | .formula _ :: rest, position, seen, output, same => by
+    obtain ⟨tracks, listed⟩ := addNewOnto_eq [(index, position)] seen output same
+    simp only [walkOnto, walk]
+    rw [walkOnto_eq bundle recurse stack index key rest (position + 1) _ _ tracks, listed]
+  | .directive parts selection :: rest, position, seen, output, same => by
+    simp only [walkOnto, walk]
+    cases resolve bundle key parts with
+    | none => rfl
+    | some child =>
+      dsimp only
+      by_cases cycle : child ∈ stack
+      · simp [cycle, Except.map]
+      · simp only [cycle, ↓reduceIte]
+        cases recurse (child :: stack) child with
+        | error failure => rfl
+        | ok items =>
+          dsimp only
+          cases select bundle selection items with
+          | error failure => rfl
+          | ok kept =>
+            dsimp only
+            obtain ⟨tracks, listed⟩ := addNewOnto_eq kept seen output same
+            rw [walkOnto_eq bundle recurse stack index key rest (position + 1) _ _ tracks, listed]
+
+/-- Compiled code calls `walkFast` for `walk`: equal on every argument, errors included. -/
+@[csimp] theorem walk_eq_fast : @walk = @walkFast := by
+  funext bundle recurse stack index key position statements output
+  have start : Tracks (Std.HashSet.ofList output) output.toArray := by
+    intro item
+    simp [Std.HashSet.contains_ofList]
+  have result := walkOnto_eq bundle recurse stack index key statements position _ _ start
+  simp only [List.toList_toArray] at result
+  exact result.symm
+
 /-- Complete expansion of one file. Fuel bounds the include depth. -/
 def closure (bundle : Bundle) : Nat → List Nat → Nat → Except Failure (List Item)
   | 0, _, _ => .error .fuel
@@ -121,6 +225,32 @@ def declarationsOf (bundle : Bundle) (items : List Item) : List Declaration :=
   items.filterMap fun item => match statementAt bundle item with
     | some (.formula value) => some value
     | _ => none
+
+/-- Each file's statements as an array, so `statementAtIn` finds a statement by position in
+    constant time where `statementAt` walks the list up to it. -/
+def statementArrays (bundle : Bundle) : Array (Array Statement) :=
+  (bundle.map fun file => file.statements.toArray).toArray
+
+def statementAtIn (arrays : Array (Array Statement)) (item : Item) : Option Statement := do
+  let file ← arrays[item.1]?
+  file[item.2]?
+
+theorem statementAtIn_eq (bundle : Bundle) (item : Item) :
+    statementAtIn (statementArrays bundle) item = statementAt bundle item := by
+  simp only [statementAtIn, statementArrays, statementAt, List.getElem?_toArray, List.getElem?_map]
+  cases bundle[item.1]? <;> simp [List.getElem?_toArray]
+
+/-- `declarationsOf` with the statement arrays built once. -/
+def declarationsOfFast (bundle : Bundle) (items : List Item) : List Declaration :=
+  let arrays := statementArrays bundle
+  items.filterMap fun item => match statementAtIn arrays item with
+    | some (.formula value) => some value
+    | _ => none
+
+/-- Compiled code calls `declarationsOfFast` for `declarationsOf`: equal on every argument. -/
+@[csimp] theorem declarationsOf_eq_fast : @declarationsOf = @declarationsOfFast := by
+  funext bundle items
+  simp only [declarationsOfFast, declarationsOf, statementAtIn_eq] <;> rfl
 
 /-- The bundle's meaning: its expanded declarations under the accepted
     source semantics. No filesystem is involved. -/

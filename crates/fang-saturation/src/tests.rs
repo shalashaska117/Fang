@@ -41,6 +41,17 @@ fn eq(positive: bool, left: Term, right: Term) -> Literal {
 
 const PRESETS: [&str; 5] = ["step1", "step2", "step3", "step4", "step5"];
 
+#[test]
+fn presets_use_the_record_certificate_bound() {
+    for preset in PRESETS {
+        let options = Options::preset(preset).unwrap();
+        assert_eq!(
+            options.max_certificate_bytes,
+            crate::final_limits::CERTIFICATE_BYTES
+        );
+    }
+}
+
 fn cited_task() -> fang_tptp_signed_roles::Prepared {
     fang_tptp_signed_roles::prepare_task(
         b"fof(unused,axiom,r(b)). fof(fact,axiom,p(a)). fof(rule,axiom,![X]:(p(X)=>q(X))). fof(goal,conjecture,q(a)).",
@@ -57,6 +68,22 @@ fn kept_cited_task() -> fang_tptp_signed_roles::Prepared {
         &fang_tptp_signed_roles::Limits::default(),
     )
     .expect("prepared kept task")
+}
+
+#[test]
+fn wide_inputs_reach_search_unless_restricted() {
+    let options = Options::preset("step5").unwrap();
+    let limit = crate::final_limits::replay_limits().max_bridge_literals;
+    assert_eq!(options.max_literals, limit);
+    let clause: Clause = (0..limit).map(|p| pred(true, p as u32, vec![])).collect();
+    let input = [clause];
+    let search = Search::new(&input, &[], &vec![0; limit], &options, Limits::default()).unwrap();
+    assert_eq!(search.stats.inputs_dropped, 0);
+    let mut restricted = options.clone();
+    restricted.max_literals = limit - 1;
+    let restricted_search =
+        Search::new(&input, &[], &vec![0; limit], &restricted, Limits::default()).unwrap();
+    assert_eq!(restricted_search.stats.inputs_dropped, 1);
 }
 
 #[test]
@@ -89,6 +116,31 @@ fn prepared_portfolio_keeps_original_input_indices_after_a_stopped_slice() {
         })
         .collect();
     assert_eq!(sources, [1, 2, 3].into_iter().collect());
+}
+
+#[test]
+fn prepared_portfolio_tries_another_slice_after_an_oversize_proof() {
+    use crate::producer::{Refutation, refute_prepared_portfolio};
+    let task = cited_task();
+    let mut options = Options::preset("step5").unwrap();
+    let first = options.clone().with_certificate_bytes(1);
+    assert!(matches!(
+        refute_prepared_portfolio(&task, &first, None, None),
+        Refutation::CertificateBytes { .. }
+    ));
+    options.portfolio = vec![(1, first), (1, options.clone())];
+    assert!(matches!(
+        refute_prepared_portfolio(&task, &options, None, None),
+        Refutation::Candidate { .. }
+    ));
+    options.max_certificate_bytes = 2;
+    let capped = options.with_certificate_bytes(usize::MAX);
+    assert_eq!(capped.portfolio[0].1.max_certificate_bytes, 1);
+    assert_eq!(capped.portfolio[1].1.max_certificate_bytes, 2);
+    assert!(matches!(
+        refute_prepared_portfolio(&task, &capped, None, None),
+        Refutation::CertificateBytes { .. }
+    ));
 }
 
 #[test]
@@ -149,6 +201,7 @@ fn prepared_portfolio_cited_replays_the_kept_task_and_never_returns_first_proof(
             assert_eq!(premises, [1, 2]);
             Ok(kept_cited_task())
         },
+        |_| usize::MAX,
     )
     .expect("kept task refuted");
     assert_eq!(result.premises, [1, 2]);
@@ -162,6 +215,7 @@ fn prepared_portfolio_cited_replays_the_kept_task_and_never_returns_first_proof(
         None,
         |_, _| Ok::<_, &'static str>(vec![1usize]),
         |_| Err("kept task refused"),
+        |_| usize::MAX,
     );
     assert!(matches!(
         failed,
@@ -182,10 +236,13 @@ fn prepared_portfolio_cited_replays_the_kept_task_and_never_returns_first_proof(
             )
             .map_err(|_| "kept preparation")
         },
+        |_| usize::MAX,
     );
+    // The kept task is satisfiable and step5 is complete, so the replay saturates; the cited route still reports no
+    // result (it never claims satisfiability).
     assert!(matches!(
         unrefutable,
-        Err(crate::cited::Error::Replay(Refutation::Unknown { .. }))
+        Err(crate::cited::Error::Replay(Refutation::Saturated { .. }))
     ));
 }
 
@@ -198,7 +255,14 @@ fn prepared_portfolio_unknown_keeps_actual_final_slice_counters() {
         &fang_tptp_signed_roles::Limits::default(),
     )
     .unwrap();
-    let options = Options::preset("step5").unwrap();
+    // A complete configuration claims the satisfiable task; destructive equality resolution keeps it unknown.
+    let complete = Options::preset("step5").unwrap();
+    assert!(matches!(
+        refute_prepared(&prepared, &complete, None, None),
+        Refutation::Saturated { .. }
+    ));
+    let mut options = complete;
+    options.der = true;
     let Refutation::Unknown {
         processed,
         attempted,
@@ -231,6 +295,108 @@ fn prove(clauses: &[Clause], functions: &[usize], predicates: &[usize], preset: 
             certificate.text
         }
         other => panic!("{preset}: no refutation, {other:?}"),
+    }
+}
+
+#[test]
+fn selecting_positive_literals_keeps_replayable_refutations() {
+    let cases = [
+        (
+            vec![
+                vec![pred(true, 0, vec![]), pred(true, 1, vec![])],
+                vec![pred(false, 0, vec![])],
+                vec![pred(false, 1, vec![])],
+            ],
+            vec![],
+            vec![0, 0],
+        ),
+        (
+            vec![
+                vec![eq(true, app(1, vec![constant(0)]), constant(0))],
+                vec![pred(true, 0, vec![app(1, vec![constant(0)])])],
+                vec![pred(false, 0, vec![constant(0)])],
+            ],
+            vec![0, 1],
+            vec![1],
+        ),
+    ];
+    for selection in ["heaviest-any", "negative-equality-any", "lookahead-any"] {
+        for reverse in ["off", "on"] {
+            for index in ["off", "on"] {
+                let options = Options::from_settings(&[
+                    ("preset".into(), "step5".into()),
+                    ("selection".into(), selection.into()),
+                    ("selection_reverse".into(), reverse.into()),
+                    ("index".into(), index.into()),
+                    ("forward_subsumption".into(), "off".into()),
+                    ("subsumption_resolution".into(), "off".into()),
+                    ("forward_demodulation".into(), "off".into()),
+                ])
+                .unwrap();
+                for (clauses, functions, predicates) in &cases {
+                    let mut search =
+                        Search::new(clauses, functions, predicates, &options, Limits::default())
+                            .unwrap();
+                    let Stop::Proof(empty) = search.run() else {
+                        panic!("missing proof: {selection}/{reverse}/{index}");
+                    };
+                    let certificate = search.certificate(empty, 1 << 20).unwrap();
+                    assert_eq!(certificate.unchecked, 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn orphan_control_preserves_replayable_simplification_and_resolution_proofs() {
+    let cases = [
+        (
+            vec![
+                vec![pred(true, 0, vec![]), pred(true, 0, vec![])],
+                vec![pred(false, 0, vec![])],
+            ],
+            vec![],
+            vec![0],
+        ),
+        (
+            vec![
+                vec![eq(true, app(2, vec![constant(0)]), constant(1))],
+                vec![pred(true, 0, vec![app(2, vec![constant(0)])])],
+                vec![pred(false, 0, vec![constant(1)])],
+            ],
+            vec![0, 0, 1],
+            vec![1],
+        ),
+        (
+            vec![
+                vec![pred(true, 0, vec![constant(0)])],
+                vec![pred(false, 0, vec![var(0)]), pred(true, 1, vec![var(0)])],
+                vec![pred(false, 1, vec![constant(0)])],
+            ],
+            vec![0],
+            vec![1, 1],
+        ),
+    ];
+    for preset in PRESETS {
+        for layering in ["none", "horn_layer", "sine_layer", "inputs_first"] {
+            for (clauses, functions, predicates) in &cases {
+                let mut options = Options::preset(preset).unwrap();
+                options.orphan_deletion = true;
+                options.horn_layer = layering == "horn_layer";
+                options.sine_layer = layering == "sine_layer";
+                options.inputs_first = layering == "inputs_first";
+                options.given_limit = Some(500);
+                let mut search =
+                    Search::new(clauses, functions, predicates, &options, Limits::default())
+                        .unwrap();
+                let Stop::Proof(empty) = search.run() else {
+                    panic!("missing proof: {preset}/{layering}");
+                };
+                let certificate = search.certificate(empty, 1 << 20).unwrap();
+                assert_eq!(certificate.unchecked, 0, "{preset}/{layering}");
+            }
+        }
     }
 }
 
@@ -575,6 +741,7 @@ fn sine_selects_premises_reached_from_the_goal() {
         .map(|index| Group {
             clauses: index..index + 1,
             goal: index == 0,
+            top_level: false,
         })
         .collect();
     // Tolerance 1: p triggers the first premise; q, in three premises, triggers none of them.
@@ -597,7 +764,25 @@ fn sine_selects_premises_reached_from_the_goal() {
         .map(|index| Group {
             clauses: index..index + 1,
             goal: false,
+            top_level: false,
         })
         .collect();
     assert_eq!(select(&clauses, &premises, 1.0, None), vec![true; 5]);
+    // q occurs in three premise groups: the threshold is strict.
+    assert_eq!(
+        crate::sine::select_with_generality(&clauses, &groups, 1.0, None, 3),
+        vec![true, true, false, false, false]
+    );
+    assert_eq!(
+        crate::sine::select_with_generality(&clauses, &groups, 1.0, None, 4),
+        vec![true, true, true, true, false]
+    );
+    assert_eq!(
+        crate::sine::select_with_generality(&clauses, &groups, 1.0, Some(1), 4),
+        vec![true, true, false, false, false]
+    );
+    assert_eq!(
+        crate::sine::levels_with_generality(&clauses, &groups, 1.0, 4),
+        vec![0, 1, 2, 2, u32::MAX]
+    );
 }

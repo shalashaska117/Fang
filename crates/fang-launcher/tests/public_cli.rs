@@ -550,7 +550,17 @@ fn existing_run_directory_is_never_overwritten() {
             fs::read(existing.join("manifest.json")).unwrap(),
             b"original bytes"
         );
-        assert_eq!(String::from_utf8_lossy(&output.stderr), "", "{profile}");
+        // The v8 profile states the reason of a refusal that leaves no record; the older profiles stay silent.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if profile == "v8" {
+            assert!(
+                stderr.starts_with("fang: adapter input, installation or I/O failure: ")
+                    && stderr.contains("File exists"),
+                "{stderr}"
+            );
+        } else {
+            assert_eq!(stderr, "", "{profile}");
+        }
         assert!(
             String::from_utf8_lossy(&output.stdout).contains("% SZS status Error for "),
             "{profile}"

@@ -169,8 +169,11 @@ mod tests {
                     },
                     positive: source_index != 2,
                     clauses,
+                    file: None,
                 })
                 .collect(),
+            original_functions: 0,
+            original_predicates: 0,
         };
         (flat, prepared)
     }

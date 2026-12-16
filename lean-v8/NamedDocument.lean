@@ -23,6 +23,18 @@ def documentOf (output : Expanded.Output) (functions : Body.Names) (file groupLa
     assemble output functions file groupLabel labels
   else .error "export-error: document names are not distinct"
 
+/-- `documentOf` with the distinct-names test made by `FangFastNodup.nodupNames`. -/
+def documentOfFast (output : Expanded.Output) (functions : Body.Names) (file groupLabel : String)
+    (labels : List String) : Except String String :=
+  if FangFastNodup.nodupNames (documentNames ((originals output).map Declaration.name) groupLabel labels) then
+    assemble output functions file groupLabel labels
+  else .error "export-error: document names are not distinct"
+
+/-- Compiled code calls `documentOfFast` for `documentOf`: equal on every argument. -/
+@[csimp] theorem documentOf_eq_fast : @documentOf = @documentOfFast := by
+  funext output functions file groupLabel labels
+  simp only [documentOf, documentOfFast, FangFastNodup.ite_nodupNames_decide]
+
 def document (limit : Nat) (bytes : List UInt8) (maximumBytes : Nat) (proof : String) (limits : FangOriginalReplay.Limits)
     (threshold maximumPredicates maximumLiterals : Aeneas.Std.Usize) (functions : Body.Names)
     (file groupLabel : String) (labels : List String) : Except String String :=

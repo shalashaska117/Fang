@@ -165,5 +165,7 @@ fn main() -> ExitCode {
             eprintln!("internal: {message}");
             ExitCode::from(5)
         }
+        V3::SplitCandidate(text) => producer::split_candidate(&text),
+        V3::Saturated { given, active } => producer::saturation_exit(given, active),
     }
 }

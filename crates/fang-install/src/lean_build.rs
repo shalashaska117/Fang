@@ -31,6 +31,7 @@ use crate::report::{self, Report};
 use crate::scan::{import_like, import_names, py_space, splitlines};
 
 /// Imports from outside lean-v8: the pinned Aeneas backend and these modules of the pinned toolchain's library.
+/// A gate may register further pinned-backend imports for its own modules (`external_imports`).
 pub const ALLOWED_EXTERNAL: [&str; 9] = [
     "Aeneas",
     "Aeneas.Data.Discriminant",
@@ -139,8 +140,84 @@ fn entries(value: &Value) -> Result<&Object> {
         .ok_or_else(|| Error::Value("Expected a JSON object".to_string()))
 }
 
+/// The outside imports that gates register in the map (`external_imports` of a gate entry). A registered
+/// import may be used only by modules whose map entry names that gate as receipt, and each one must be used.
+fn registered_external(
+    project: &Path,
+    lean_map: &Value,
+    modules: &BTreeMap<String, String>,
+) -> Result<BTreeSet<String>> {
+    let mut by_gate: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if let Some(gates) = lean_map.get("gates") {
+        for (gate, entry) in entries(gates)?.iter() {
+            let Some(listed) = entry.get("external_imports") else {
+                continue;
+            };
+            let listed = listed.as_array().ok_or_else(|| {
+                Error::Value(format!("External imports of {gate} are not a list"))
+            })?;
+            let mut names = BTreeSet::new();
+            for name in listed {
+                let name = name.as_str().unwrap_or_default();
+                require(
+                    !name.is_empty()
+                        && !ALLOWED_EXTERNAL.contains(&name)
+                        && !modules.contains_key(name)
+                        && names.insert(name.to_string()),
+                    format!("Invalid external import registration in {gate}: {name}"),
+                )?;
+            }
+            by_gate.insert(gate.to_string(), names);
+        }
+    }
+    if by_gate.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let files = entries(field(lean_map, "files")?)?;
+    let mut used = BTreeSet::new();
+    for (module, relative) in modules {
+        let owner = files
+            .get(relative)
+            .and_then(|entry| entry.get("receipt"))
+            .and_then(Value::as_str);
+        for import in imports(&project.join(relative))? {
+            if modules.contains_key(&import) || ALLOWED_EXTERNAL.contains(&import.as_str()) {
+                continue;
+            }
+            let registered_by: Vec<&String> = by_gate
+                .iter()
+                .filter(|(_, names)| names.contains(&import))
+                .map(|(gate, _)| gate)
+                .collect();
+            if registered_by.is_empty() {
+                // Unregistered: the closure check reports it as unpinned.
+                continue;
+            }
+            let gate = owner.filter(|owner| registered_by.iter().any(|gate| gate == owner));
+            let Some(gate) = gate else {
+                return Err(Error::Value(format!(
+                    "External import {import} is registered for another gate than {module}"
+                )));
+            };
+            used.insert((gate.to_string(), import));
+        }
+    }
+    let mut registered = BTreeSet::new();
+    for (gate, names) in by_gate {
+        for name in names {
+            require(
+                used.contains(&(gate.clone(), name.clone())),
+                format!("Registered external import is not imported by {gate}: {name}"),
+            )?;
+            registered.insert(name);
+        }
+    }
+    Ok(registered)
+}
+
 /// `check_closures(project, lean_map)`: every executable closure equals its pin, the library is exactly the
-/// modules no executable roots, and every outside import is allowed. Returns the closure sizes.
+/// modules no executable roots, and every outside import is allowed or registered by the importing module's
+/// gate. Returns the closure sizes.
 pub fn check_closures(project: &Path, lean_map: &Value) -> Result<Value> {
     let mut modules = BTreeMap::new();
     for (relative, _) in entries(field(lean_map, "files")?)?.iter() {
@@ -148,6 +225,7 @@ pub fn check_closures(project: &Path, lean_map: &Value) -> Result<Value> {
             modules.insert(stem.replace('/', "."), relative.to_string());
         }
     }
+    let registered = registered_external(project, lean_map, &modules)?;
     let mut mains = BTreeSet::new();
     let mut external = BTreeSet::new();
     let mut sizes = Object::new();
@@ -186,7 +264,7 @@ pub fn check_closures(project: &Path, lean_map: &Value) -> Result<Value> {
     external.extend(library_external);
     let unpinned: Vec<&String> = external
         .iter()
-        .filter(|name| !ALLOWED_EXTERNAL.contains(&name.as_str()))
+        .filter(|name| !ALLOWED_EXTERNAL.contains(&name.as_str()) && !registered.contains(*name))
         .collect();
     require(
         unpinned.is_empty(),
@@ -204,20 +282,149 @@ pub fn check_closures(project: &Path, lean_map: &Value) -> Result<Value> {
         "external",
         strings(&external.into_iter().collect::<Vec<_>>()),
     );
+    if !registered.is_empty() {
+        sizes.set(
+            "registered_external",
+            strings(&registered.into_iter().collect::<Vec<_>>()),
+        );
+    }
     Ok(Value::Object(sizes))
 }
 
-/// `audit_text(roots, names)`. The comment names the Python script so that the file stays byte-equal on the
-/// comparison tree.
+fn numeric_name_component(component: &str) -> bool {
+    !component.is_empty() && component.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn audit_command(name: &str) -> String {
+    if !name.split('.').any(numeric_name_component) {
+        return format!("#print axioms {name}");
+    }
+    // A printed numeric Name component is not an identifier token. Quoting it would
+    // change Name.num into Name.str, so construct the exact Name before elaboration.
+    let mut identifier = "Lean.Name.anonymous".to_string();
+    for component in name.split('.') {
+        identifier = if numeric_name_component(component) {
+            format!("(Lean.Name.num {identifier} {component})")
+        } else {
+            let quoted = component
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+                .replace('\t', "\\t");
+            format!("(Lean.Name.str {identifier} \"{quoted}\")")
+        };
+    }
+    format!(
+        "run_cmd Lean.Elab.Command.elabCommand (← `(command| #print axioms $(Lean.mkIdent {identifier})))"
+    )
+}
+
+/// `audit_text(roots, names)`. Ordinary names preserve the historical script's bytes.
+/// Numeric Name components use the same Lean print command with an exact identifier.
 pub fn audit_text(roots: &[String], names: &[String]) -> String {
     let mut lines = vec![
         "-- Fixed axiom audit generated by tools/build-v8-lean.py from lean-v8/audits.json."
             .to_string(),
     ];
+    if names
+        .iter()
+        .any(|name| name.split('.').any(numeric_name_component))
+    {
+        lines.push("import Lean".to_string());
+    }
     lines.extend(roots.iter().map(|root| format!("import {root}")));
     lines.push(String::new());
-    lines.extend(names.iter().map(|name| format!("#print axioms {name}")));
+    lines.extend(names.iter().map(|name| audit_command(name)));
     lines.join("\n") + "\n"
+}
+
+/// Compare a complete, ownership-aware declaration enumeration in an isolated
+/// executable context. This keeps homonymous entry points out of the global map.
+pub fn check_isolated_audit(stdout: &str, entry: &Value) -> Result<Value> {
+    require(
+        entry.get("kind").and_then(Value::as_str) == Some("fang-infinite-declarations-v1"),
+        "Unknown isolated audit kind",
+    )?;
+    let expected = field(entry, "declarations")?
+        .as_array()
+        .ok_or_else(|| Error::Value("Missing isolated declarations".into()))?;
+    let owners = str_list(entry.get("modules"));
+    require(
+        !expected.is_empty() && !owners.is_empty(),
+        "Empty isolated audit",
+    )?;
+    let mut expected_by_name = BTreeMap::new();
+    for row in expected {
+        let name = field(row, "name")?
+            .as_str()
+            .ok_or_else(|| Error::Value("Isolated declaration has no name".into()))?;
+        require(
+            expected_by_name.insert(name, row).is_none(),
+            "Duplicate isolated declaration",
+        )?;
+        require(
+            owners
+                .iter()
+                .any(|owner| Some(owner.as_str()) == row.get("module").and_then(Value::as_str)),
+            "Isolated declaration has an unlisted owner",
+        )?;
+        for flag in ["unsafe", "extern", "implemented_by"] {
+            require(
+                row.get(flag).and_then(Value::as_bool) == Some(false),
+                "Isolated declaration has an unsafe or external implementation",
+            )?;
+        }
+        let axioms = field(row, "axioms")?
+            .as_array()
+            .ok_or_else(|| Error::Value("Missing isolated axiom list".into()))?;
+        require(
+            axioms.iter().all(|axiom| {
+                matches!(
+                    axiom.as_str(),
+                    Some("propext" | "Quot.sound" | "Classical.choice")
+                )
+            }),
+            "Isolated declaration uses an unapproved axiom",
+        )?;
+    }
+    let mut lines = stdout.lines();
+    let count = lines
+        .next()
+        .and_then(|line| line.strip_prefix("FANG_INFINITE_COUNT\t"))
+        .and_then(|count| count.parse::<usize>().ok());
+    require(
+        count == Some(expected.len()),
+        "Isolated declaration count differs",
+    )?;
+    let mut seen = BTreeSet::new();
+    for line in lines {
+        let json = line
+            .strip_prefix("FANG_INFINITE_DECL\t")
+            .ok_or_else(|| Error::Value("Unexpected isolated audit output".into()))?;
+        let row = fang_json::parse(json.as_bytes(), &Default::default())
+            .map_err(|error| Error::Value(error.to_string()))?;
+        let name = field(&row, "name")?
+            .as_str()
+            .ok_or_else(|| Error::Value("Isolated output has no name".into()))?;
+        require(
+            seen.insert(name.to_owned()),
+            "Duplicate isolated audit output",
+        )?;
+        require(
+            expected_by_name.get(name).copied() == Some(&row),
+            format!("Isolated declaration changed: {name}"),
+        )?;
+    }
+    require(
+        seen.len() == expected.len(),
+        "Isolated declarations are missing",
+    )?;
+    Ok(object(vec![
+        ("declarations", expected.len().into()),
+        ("ownership_verified", true.into()),
+        ("complete_record_match", true.into()),
+    ]))
 }
 
 /// The parsed command line.
@@ -698,12 +905,47 @@ fn build(
                 path_arg(&project),
                 "env".into(),
                 "lean".into(),
+                "-Dlinter.auxLemma=false".into(),
                 path_arg(&audit_file),
             ],
         )?;
         require(stderr.is_empty(), "Axiom audit wrote diagnostics")?;
         reports.extend(adapt::parse_build_audit(&stdout, &gate_names, &recorded)?);
     }
+    let mut isolated_reports = Object::new();
+    if let Some(isolated) = audits.get("isolated") {
+        for (gate, entry) in entries(isolated)?.iter() {
+            let source = field(entry, "source")?
+                .as_str()
+                .ok_or_else(|| Error::Value("Missing isolated audit source".into()))?;
+            require(
+                Some(fang_hash::sha256_hex(source.as_bytes()).as_str())
+                    == entry.get("source_sha256").and_then(Value::as_str),
+                "Isolated audit source hash differs",
+            )?;
+            let file = audit_dir.join(format!("Isolated{}.lean", isolated_reports.len()));
+            write_bytes(&file, source.as_bytes())?;
+            let (stdout, stderr) = run(
+                supervisor,
+                &format!("isolated-audit-{}", isolated_reports.len()),
+                vec![
+                    path_arg(lake),
+                    "-d".into(),
+                    path_arg(&project),
+                    "env".into(),
+                    "lean".into(),
+                    "-DwarningAsError=true".into(),
+                    path_arg(&file),
+                ],
+            )?;
+            require(stderr.is_empty(), "Isolated audit wrote diagnostics")?;
+            isolated_reports.set(gate, check_isolated_audit(&stdout, entry)?);
+        }
+    }
+    report.set(
+        "isolated_declaration_audits",
+        Value::Object(isolated_reports),
+    );
     let mut all_names: Vec<&str> = audit_names.keys().collect();
     all_names.sort();
     require(
@@ -857,6 +1099,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn isolated_audit_preserves_owner_and_rejects_missing_or_unsafe_records() {
+        let parse = |text: &str| fang_json::parse(text.as_bytes(), &Default::default()).unwrap();
+        let row = r#"{"name":"main","module":"InfiniteNativeMain","axioms":["propext"],"unsafe":false,"extern":false,"implemented_by":false,"parts":[["str","main"]]}"#;
+        let mut entry = Object::new();
+        entry.set("kind", "fang-infinite-declarations-v1");
+        entry.set("modules", Value::Array(vec!["InfiniteNativeMain".into()]));
+        entry.set("declarations", Value::Array(vec![parse(row)]));
+        let entry = Value::Object(entry);
+        let output = format!("FANG_INFINITE_COUNT\t1\nFANG_INFINITE_DECL\t{row}\n");
+        assert!(check_isolated_audit(&output, &entry).is_ok());
+        assert!(
+            check_isolated_audit(&output.replace("InfiniteNativeMain", "AnotherMain"), &entry)
+                .is_err()
+        );
+        assert!(check_isolated_audit("FANG_INFINITE_COUNT\t1\n", &entry).is_err());
+        assert!(
+            check_isolated_audit(&format!("{output}FANG_INFINITE_DECL\t{row}\n"), &entry).is_err()
+        );
+        assert!(
+            check_isolated_audit(
+                &output.replace("\"unsafe\":false", "\"unsafe\":true"),
+                &entry
+            )
+            .is_err()
+        );
+        let mut unsafe_entry = entry.clone();
+        unsafe_entry.as_object_mut().unwrap().set(
+            "declarations",
+            Value::Array(vec![parse(
+                &row.replace("\"unsafe\":false", "\"unsafe\":true"),
+            )]),
+        );
+        assert!(check_isolated_audit(&output, &unsafe_entry).is_err());
+    }
+
+    #[test]
     fn splitlines_follows_python() {
         assert_eq!(
             splitlines("a\nb\r\nc\rd\x0be\u{2028}f"),
@@ -896,6 +1174,19 @@ mod tests {
             "-- Fixed axiom audit generated by tools/build-v8-lean.py from lean-v8/audits.json.\nimport A\nimport B\n\n\
 #print axioms x\n#print axioms y\n"
         );
+    }
+
+    #[test]
+    fn audit_numeric_components_preserve_name_constructors() {
+        let command = audit_command("_private.Test.0.theorem");
+        assert_eq!(
+            command,
+            "run_cmd Lean.Elab.Command.elabCommand (← `(command| #print axioms $(Lean.mkIdent (Lean.Name.str (Lean.Name.num (Lean.Name.str (Lean.Name.str Lean.Name.anonymous \"_private\") \"Test\") 0) \"theorem\"))))"
+        );
+        let text = audit_text(&["Test".into()], &["_private.Test.0.theorem".into()]);
+        assert!(text.contains("\nimport Lean\nimport Test\n\n"));
+        assert_eq!(audit_command("Fang.eq_1"), "#print axioms Fang.eq_1");
+        assert_eq!(audit_command("Fang.x0"), "#print axioms Fang.x0");
     }
 
     #[test]
@@ -974,6 +1265,89 @@ mod tests {
             error.typed(),
             "ValueError: Unpinned external import: Unreviewed.External"
         );
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn backend_imports_need_a_registration_by_the_importing_gate() {
+        let directory = std::env::temp_dir().join(format!(
+            "fang-install-closure-registered-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("Library.lean"), "-- Synthetic library.\n").unwrap();
+        fs::write(directory.join("Other.lean"), "-- Another gate.\n").unwrap();
+        let main = directory.join("InfiniteMain.lean");
+        fs::write(&main, "import Library\nimport Mathlib.Tactic.Tauto\n").unwrap();
+        let map = |registered: &[&str], owner: &str| {
+            object(vec![
+                (
+                    "files",
+                    object(vec![
+                        ("Library.lean", object(vec![("receipt", "g".into())])),
+                        ("Other.lean", object(vec![("receipt", "h".into())])),
+                        ("InfiniteMain.lean", object(vec![("receipt", owner.into())])),
+                    ]),
+                ),
+                (
+                    "executables",
+                    object(vec![(
+                        "infinite",
+                        object(vec![
+                            ("root", "InfiniteMain".into()),
+                            (
+                                "closure",
+                                strings(&["Library".to_string(), "InfiniteMain".to_string()]),
+                            ),
+                        ]),
+                    )]),
+                ),
+                (
+                    "gates",
+                    object(vec![
+                        (
+                            "g",
+                            object(vec![(
+                                "external_imports",
+                                strings(
+                                    &registered
+                                        .iter()
+                                        .map(|name| name.to_string())
+                                        .collect::<Vec<_>>(),
+                                ),
+                            )]),
+                        ),
+                        ("h", object(vec![])),
+                    ]),
+                ),
+                (
+                    "library_roots",
+                    strings(&["Library".to_string(), "Other".to_string()]),
+                ),
+            ])
+        };
+        let error = check_closures(&directory, &map(&[], "g")).unwrap_err();
+        assert_eq!(
+            error.typed(),
+            "ValueError: Unpinned external import: Mathlib.Tactic.Tauto"
+        );
+        let accepted = check_closures(&directory, &map(&["Mathlib.Tactic.Tauto"], "g")).unwrap();
+        assert_eq!(
+            accepted.get("registered_external"),
+            Some(&strings(&["Mathlib.Tactic.Tauto".to_string()]))
+        );
+        // Another gate's module may not use the registration.
+        assert!(check_closures(&directory, &map(&["Mathlib.Tactic.Tauto"], "h")).is_err());
+        // An unused, a duplicate, a base or a local registration is refused.
+        for registered in [
+            &["Mathlib.Tactic.Tauto", "Mathlib.Data.Fintype.Basic"][..],
+            &["Mathlib.Tactic.Tauto", "Mathlib.Tactic.Tauto"][..],
+            &["Mathlib.Tactic.Tauto", "Std"][..],
+            &["Mathlib.Tactic.Tauto", "Library"][..],
+        ] {
+            assert!(check_closures(&directory, &map(registered, "g")).is_err());
+        }
         fs::remove_dir_all(&directory).unwrap();
     }
 

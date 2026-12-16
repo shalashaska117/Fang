@@ -44,6 +44,7 @@ fn cited_named_bundle_replays_original_include_item_with_new_numbering() {
             assert_eq!(kept.predicate_arities, vec![1]);
             Ok(kept)
         },
+        |_| usize::MAX,
     )
     .unwrap();
     assert_eq!(candidate.premises, vec![(1, 1)]);
@@ -76,6 +77,7 @@ fn cited_named_true_goal_replays_with_no_premises() {
                 .map(|(_, _, prepared)| prepared)
                 .map_err(|error| format!("{error:?}"))
         },
+        |_| usize::MAX,
     )
     .unwrap();
     assert!(candidate.premises.is_empty());

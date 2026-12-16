@@ -50,17 +50,13 @@ fn default_limits_match_the_checker() {
         input.max_clauses,
         literal(RECORD, "def declarationLimit : Nat")
     );
-    assert_eq!(
-        input.max_literals,
-        literal(RECORD, "def maximumLiterals : Usize")
-    );
     // The per-formula limits of the Skolem core, which the checker applies to each formula.
     let core = block("core := {");
     // The decoders of round one read formulas to height 64 on every path, so the parser stops
     // there too; the record's formula height applies when the decoder takes it (round two), and
     // it must stay within the parser's stack-checked ceiling.
     assert_eq!(limits.max_formula_depth, 64);
-    assert!(literal(core, "max_formula_depth") <= FORMULA_DEPTH_CEILING);
+    assert_eq!(literal(core, "max_formula_depth"), FORMULA_DEPTH_CEILING);
     assert_eq!(limits.max_formula_nodes, literal(core, "max_formula_nodes"));
     assert_eq!(limits.max_binders, literal(core, "max_binders"));
     assert_eq!(input.max_term_depth, literal(core, "max_term_depth"));
@@ -87,6 +83,25 @@ fn default_limits_match_the_checker() {
     assert_eq!(limits.max_distinct_objects, 64);
     assert_eq!(input.max_operations, usize::MAX);
     assert_eq!(OPERATIONS_PER_BYTE, 8);
+}
+
+/// The encoder receives the CNF width separately from the FOF distribution limit.
+#[test]
+fn cnf_width_at_equality_conversion() {
+    let width = literal(RECORD, "def maximumLiterals : Usize");
+    let predicates = literal(RECORD, "def maximumPredicates : Usize");
+    let encode = |count| {
+        let atoms: Vec<_> = (0..count).map(|i| format!("p{i}")).collect();
+        let text = format!("cnf(a,axiom,({})).", atoms.join("|"));
+        fang_tptp_coverage_candidate::parse(text.as_bytes(), &Limits::default())
+            .unwrap()
+            .encode(predicates, width)
+    };
+    encode(width).unwrap();
+    assert!(matches!(
+        encode(width + 1),
+        Err(fang_fof_equality_bridge::Error::LiteralLimit)
+    ));
 }
 
 /// One formula with 6 binders, 9 formula nodes and 67 term nodes.

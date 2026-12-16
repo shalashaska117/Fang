@@ -16,6 +16,43 @@ fn candidate(input: &[u8], selection: Selection) -> bool {
 }
 
 #[test]
+fn both_routes_count_distinct_cnf_literals() {
+    use fang_tptp_signed_roles::{BRIDGE_LITERALS, prepare_task_named};
+    let limits = Limits::default();
+    for (width, accepted) in [
+        (256, true),
+        (257, true),
+        (BRIDGE_LITERALS, true),
+        (BRIDGE_LITERALS + 1, false),
+    ] {
+        for repeated in [false, true] {
+            let literals = (0..width)
+                .map(|index| format!("p{}", if repeated { 0 } else { index }))
+                .collect::<Vec<_>>()
+                .join("|");
+            let text = format!("cnf(a,axiom,({literals})).");
+            let bytes = text.as_bytes();
+            for result in [
+                prepare_task(bytes, Selection::Inputs, &limits),
+                prepare_task_named(bytes, Selection::Inputs, &limits, 8),
+            ] {
+                if repeated || accepted {
+                    let task = result.unwrap();
+                    assert_eq!(task.clauses[0].len(), if repeated { 1 } else { width });
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(Error::Encoding(
+                            fang_fof_equality_bridge::Error::LiteralLimit
+                        ))
+                    ));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn goal_task_produces_a_version_8_candidate() {
     let input = b"fof(a,axiom,![X]:(p(X)=>q(X))).fof(b,axiom,p(c)).fof(g,conjecture,?[Y]:q(Y)).";
     assert!(candidate(input, Selection::Goal(0)));
@@ -151,4 +188,32 @@ fn true_cnf_premise_has_no_clause() {
     )
     .unwrap();
     assert_eq!(task.clauses.len(), 1);
+}
+
+#[test]
+fn a_certificate_over_its_byte_bound_is_a_resource_stop() {
+    let input = b"cnf(a,axiom,p).cnf(n,negated_conjecture,~p).";
+    let produced = produce_task(input, Selection::Inputs, &Limits::default()).unwrap();
+    let Outcome::CandidateRefutation {
+        certificate, text, ..
+    } = produced.outcome
+    else {
+        panic!("expected a candidate");
+    };
+    assert_eq!(
+        fang_tptp_signed_roles::certificate_text(&certificate, text.len()).unwrap(),
+        text
+    );
+    for bound in [text.len() - 1, 1] {
+        let error = fang_tptp_signed_roles::certificate_text(&certificate, bound).unwrap_err();
+        assert!(matches!(error, Error::Serialization(_)), "{error:?}");
+        assert_eq!(fang_tptp_signed_roles::error_kind(&error), "resource");
+    }
+    let work = fang_equality_search::Error::Resource("work limit");
+    let stopped = Error::Search(fang_equality_search::PreparedError::Search(work));
+    assert_eq!(fang_tptp_signed_roles::error_kind(&stopped), "resource");
+    assert_eq!(
+        fang_tptp_signed_roles::error_kind(&Error::Internal("x")),
+        "internal"
+    );
 }

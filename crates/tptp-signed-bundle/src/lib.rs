@@ -59,16 +59,18 @@ fn copy_quoted(bytes: &[u8], start: usize, output: &mut Vec<u8>) -> Option<usize
     }
 }
 
-/// Copy whitespace and comments; return the next position.
+/// Copy layout and comments; return the next position. Layout is TPTP white space as the Lean lexer reads it
+/// (`Fang.TptpCandidate.whitespace`): the space and the bytes 9 to 13, so vertical tab and form feed included.
+/// A `%` comment ends at CR or LF, as in the Lean lexer (`TptpLexical.piece`).
 fn copy_layout(bytes: &[u8], mut position: usize, output: &mut Vec<u8>) -> Option<usize> {
     loop {
         match bytes.get(position) {
-            Some(b' ' | b'\t' | b'\r' | b'\n') => {
+            Some(b' ' | b'\t'..=b'\r') => {
                 output.push(bytes[position]);
                 position += 1;
             }
             Some(b'%') => {
-                while position < bytes.len() && bytes[position] != b'\n' {
+                while position < bytes.len() && !matches!(bytes[position], b'\n' | b'\r') {
                     output.push(bytes[position]);
                     position += 1;
                 }
@@ -456,6 +458,15 @@ fn write_flat(
     })
 }
 
+/// `prepared` with the bundle file of each declaration recorded in its origin (`Origin::file`), read from the flat
+/// text's items; the generated disequalities, which have no item, keep None. Clauses and symbols are unchanged.
+fn with_files(flat: &Flat, mut prepared: Prepared) -> Prepared {
+    for origin in &mut prepared.origins {
+        origin.file = flat.items.get(origin.source_index).map(|&(file, _)| file);
+    }
+    prepared
+}
+
 /// The bundle item of the selected goal, if any, and the prepared task.
 pub fn prepare_bundle_task(
     bundle: &Bundle,
@@ -471,6 +482,7 @@ pub fn prepare_bundle_task(
     );
     let prepared = fang_tptp_signed_roles::prepare_task(flat.text.as_bytes(), selection, &limits)
         .map_err(Error::Signed)?;
+    let prepared = with_files(&flat, prepared);
     Ok((flat, prepared))
 }
 
@@ -487,8 +499,10 @@ pub fn produce_bundle_task(
         flat.text.len(),
         flat.distinct_clauses,
     );
-    let produced = fang_tptp_signed_roles::produce_task(flat.text.as_bytes(), selection, &limits)
-        .map_err(Error::Signed)?;
+    let mut produced =
+        fang_tptp_signed_roles::produce_task(flat.text.as_bytes(), selection, &limits)
+            .map_err(Error::Signed)?;
+    produced.prepared = with_files(&flat, produced.prepared);
     Ok((flat, produced))
 }
 
@@ -505,6 +519,7 @@ const PREMISE_ROLES: &[&str] = &[
     "axiom",
     "hypothesis",
     "definition",
+    "assumption",
     "lemma",
     "theorem",
     "corollary",
@@ -514,6 +529,7 @@ const INPUT_ROLES: &[&str] = &[
     "axiom",
     "hypothesis",
     "definition",
+    "assumption",
     "lemma",
     "theorem",
     "corollary",
@@ -594,6 +610,7 @@ pub fn prepare_cited_task(
     );
     let prepared = fang_tptp_signed_roles::prepare_task(kept.text.as_bytes(), selection, &limits)
         .map_err(Error::Signed)?;
+    let prepared = with_files(&kept, prepared);
     Ok((citations, kept, prepared))
 }
 
@@ -611,8 +628,10 @@ pub fn produce_cited_task(
         kept.text.len(),
         kept.distinct_clauses,
     );
-    let produced = fang_tptp_signed_roles::produce_task(kept.text.as_bytes(), selection, &limits)
-        .map_err(Error::Signed)?;
+    let mut produced =
+        fang_tptp_signed_roles::produce_task(kept.text.as_bytes(), selection, &limits)
+            .map_err(Error::Signed)?;
+    produced.prepared = with_files(&kept, produced.prepared);
     Ok((citations, kept, produced))
 }
 
@@ -648,6 +667,41 @@ pub use cited_inputs::{InputOriginError, cited_inputs};
 #[cfg(test)]
 mod object_metadata_tests {
     use super::*;
+
+    #[test]
+    fn a_percent_comment_ends_at_carriage_return() {
+        // The Lean lexer and the coverage parser read three records here; b is not inside the comment.
+        let source = b"fof(a,axiom,p).% c\rfof(b,conjecture,q).\nfof(c,axiom,r).";
+        let (neutral, roles) = neutral_roles(source, 0).unwrap();
+        assert_eq!(
+            roles.values().map(String::as_str).collect::<Vec<_>>(),
+            ["axiom", "conjecture", "axiom"]
+        );
+        assert_eq!(
+            neutral,
+            b"fof(a,axiom,p).% c\rfof(b,axiom,q).\nfof(c,axiom,r).".to_vec()
+        );
+    }
+
+    #[test]
+    fn vertical_tab_and_form_feed_are_layout_before_role_words() {
+        // The development fixture: leading layout with VT and FF, and records without layout between them.
+        let source = b" \t\n\x0b\x0c\rfof(a,axiom,(p=>q)). \t\n\x0b\x0c\rfof(b,axiom,p).fof(c,\x0b\x0cconjecture\x0c,~q).";
+        let (neutral, roles) = neutral_roles(source, 0).unwrap();
+        assert_eq!(
+            roles.values().map(String::as_str).collect::<Vec<_>>(),
+            ["axiom", "axiom", "conjecture"]
+        );
+        assert_eq!(
+            neutral.len(),
+            source.len() - "conjecture".len() + "axiom".len()
+        );
+        for layout in [b'\x0b', b'\x0c'] {
+            let mut output = Vec::new();
+            assert_eq!(copy_layout(&[layout, b'f'], 0, &mut output), Some(1));
+            assert_eq!(output, [layout]);
+        }
+    }
 
     #[test]
     fn object_metadata_follows_rendering_quotes_comments_and_escapes() {

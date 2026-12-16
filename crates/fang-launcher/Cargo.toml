@@ -18,11 +18,19 @@ name = "fang-launcher"
 path = "src/main.rs"
 
 [dependencies]
+fang-epr-runtime = { path = "../fang-epr-runtime" }
 fang-hash = { path = "../fang-hash" }
 fang-json = { path = "../fang-json" }
 fang-supervisor = { path = "../fang-supervisor" }
 fang-axiom-audit = { path = "../fang-axiom-audit" }
 fang-kernel-workspace = { path = "../fang-kernel-workspace" }
+# The producers the single-process --casc runs in the launcher (`v8/inproc.rs`).
+fang-saturation = { path = "../fang-saturation" }
+fang-epr-producer = { path = "../epr-producer" }
+fang-models = { path = "../fang-models" }
+fang-infinite-models = { path = "../fang-infinite-models" }
+fang-ueq-completion = { path = "../fang-ueq-completion" }
 
 [lints.rust]
 unsafe_code = "forbid"
+

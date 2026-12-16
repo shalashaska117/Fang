@@ -269,7 +269,7 @@ fn literal_variables(literal: &Flat) -> Vec<u32> {
     output
 }
 
-fn renumbered(literals: Vec<Flat>) -> FlatClause {
+pub(crate) fn renumbered(literals: Vec<Flat>) -> FlatClause {
     let mut map: HashMap<u32, u32> = HashMap::new();
     let mut next = 0u32;
     let mut rename = |item: u32| -> u32 {

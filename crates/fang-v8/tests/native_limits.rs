@@ -39,12 +39,22 @@ fn native_limits_match_the_lean_record() {
     assert_eq!(skolem.max_functions, record("max_functions"));
     assert_eq!(skolem.max_skolem_symbols, record("max_skolem_symbols"));
     assert_eq!(
+        skolem.core.max_formula_depth,
+        record("def formulaDepthLimit : Nat")
+    );
+    assert_eq!(
         limits.max_predicates,
         record("def maximumPredicates : Usize")
     );
     assert_eq!(
         limits.max_bridge_literals,
         record("def maximumLiterals : Usize")
+    );
+    assert!(limits.separate_cnf_width);
+    assert_eq!(limits.search.input.max_literals, limits.max_bridge_literals);
+    assert_eq!(
+        limits.search.reconstruction.max_literals,
+        limits.max_bridge_literals
     );
     // The Skolem core block comes first in the record, so each field's first occurrence is its own.
     // The clause and literal counts are the pipeline's whole-problem output caps, which the

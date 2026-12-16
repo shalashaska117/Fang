@@ -31,7 +31,12 @@ path = "src/bin/fang-check-suite.rs"
 name = "fang-fetch-v8-backend"
 path = "src/bin/fang-fetch-v8-backend.rs"
 
+[[bin]]
+name = "fang-epr-kernel-helpers"
+path = "src/bin/fang-epr-kernel-helpers.rs"
+
 [dependencies]
+fang-epr-runtime = { path = "../fang-epr-runtime" }
 fang-hash = { path = "../fang-hash" }
 fang-json = { path = "../fang-json" }
 fang-toml = { path = "../fang-toml" }
@@ -42,3 +47,4 @@ fang-launcher = { path = "../fang-launcher" }
 
 [lints.rust]
 unsafe_code = "forbid"
+

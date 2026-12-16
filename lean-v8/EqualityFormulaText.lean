@@ -58,6 +58,32 @@ def formulaTokens : NamedQuantifiedEquality.Formula → List String
   | .all binder body => "!" :: "[" :: binder :: "]" :: ":" :: formulaTokens body
   | .ex binder body => "?" :: "[" :: binder :: "]" :: ":" :: formulaTokens body
 
+/-- The tokens of a formula followed by `rest`. Each token is consed once, where
+    `formulaTokens` copies the tokens of a right operand to append its closing
+    parenthesis, which is quadratic for a long conjunction. -/
+def formulaTokensOnto : NamedQuantifiedEquality.Formula → List String → List String
+  | .atom value, rest => "(" :: (atomTokens value ++ ")" :: rest)
+  | .truth, rest => "$true" :: rest
+  | .falsity, rest => "$false" :: rest
+  | .neg body, rest => "~" :: formulaTokensOnto body rest
+  | .conj left right, rest => "(" :: formulaTokensOnto left ("&" :: formulaTokensOnto right (")" :: rest))
+  | .disj left right, rest => "(" :: formulaTokensOnto left ("|" :: formulaTokensOnto right (")" :: rest))
+  | .implies left right, rest => "(" :: formulaTokensOnto left ("=>" :: formulaTokensOnto right (")" :: rest))
+  | .all binder body, rest => "!" :: "[" :: binder :: "]" :: ":" :: formulaTokensOnto body rest
+  | .ex binder body, rest => "?" :: "[" :: binder :: "]" :: ":" :: formulaTokensOnto body rest
+
+def formulaTokensFast (formula : NamedQuantifiedEquality.Formula) : List String :=
+  formulaTokensOnto formula []
+
+theorem formulaTokensOnto_eq (formula : NamedQuantifiedEquality.Formula) (rest : List String) :
+    formulaTokensOnto formula rest = formulaTokens formula ++ rest := by
+  induction formula generalizing rest <;> simp [formulaTokensOnto, formulaTokens, *]
+
+/-- Compiled code calls `formulaTokensFast` for `formulaTokens`: equal on every formula. -/
+@[csimp] theorem formulaTokens_eq_fast : @formulaTokens = @formulaTokensFast := by
+  funext formula
+  simp [formulaTokensFast, formulaTokensOnto_eq]
+
 mutual
 theorem term_tokens_grammar (term : Source.Term) (valid : TermNames term)
     (suffix : List String) (boundary : suffix.head? ≠ some "(") :

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Pietro Pellegrino. BSD 3-Clause license.
-//! The formula depth bound: exact at 64 and at the record's 2,984, capped at `FORMULA_DEPTH_CEILING`
+//! The formula depth bound: exact at 64 and at the record's 4,096, capped at `FORMULA_DEPTH_CEILING`
 //! when a caller asks for more, and the deepest admitted shapes parse, encode and drop on half of the
 //! 8 MiB main-thread stack the producers parse on. The boundaries are those of the Lean decoder
 //! `CnfBoolean.declarationD` (`CnfBooleanDeclarationDepthControls.lean`).
@@ -38,10 +38,8 @@ fn grouped(count: usize) -> String {
     format!("fof(a,axiom,{}p{}).", "~(".repeat(count), ")".repeat(count))
 }
 
-/// Runs `check` on a thread with half of the 8 MiB main-thread stack in a release build, the build the
-/// producers ship. The deepest admitted shape, nested quantifiers, needs about 2.6 MiB there (2,587 KiB
-/// here and 2,395 KiB in the CNF candidate, measured on 2026-11-08), more than the 2 MiB of a test
-/// thread. A debug build needs about 24 MiB (24,392 KiB and 20,836 KiB), so it gets 48 MiB.
+/// Test the shipped release build on half the native main thread's 8 MiB stack.
+/// The debug build uses larger frames, so it gets a separate 48 MiB stack.
 fn on_stack(check: impl FnOnce() + Send + 'static) {
     let stack = if cfg!(debug_assertions) {
         48 << 20
@@ -111,8 +109,8 @@ fn bound_is_exact_at_64() {
 
 #[test]
 fn bound_is_exact_at_the_record_height() {
-    assert_eq!(FORMULA_DEPTH_CEILING, 2_984);
-    on_stack(|| check_bound(2_984, 2_984));
+    assert_eq!(FORMULA_DEPTH_CEILING, 4_096);
+    on_stack(|| check_bound(4_096, 4_096));
 }
 
 #[test]

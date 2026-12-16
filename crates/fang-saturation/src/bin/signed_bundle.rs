@@ -10,16 +10,19 @@
 use fang_equality_search::{Error as SearchError, PreparedError};
 use fang_saturation::producer::{self, FLAGS_USAGE, Mode, Outcome as V3};
 use fang_tptp_coverage_candidate::Root;
-use fang_tptp_full_frontend_candidate::Role;
+#[path = "../experimental/final_limits.rs"]
+mod final_limits;
+
 use fang_tptp_signed_bundle::{
-    Error as BundleError, error_kind, flatten, prepare_bundle_task, produce_bundle_task, sealed,
+    Error as BundleError, error_kind, flatten, prepare_bundle_task, prepare_bundle_task_named,
+    produce_bundle_task, sealed,
 };
 use fang_tptp_signed_roles::{Error as SignedError, Limits, Outcome, Selection, render};
 use std::io::{Read, Write};
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "usage: signed-bundle-produce [--render] [--skolem-symbols N] (--goal N | --inputs | --goals) ROOT PATH FILE [ROOT PATH FILE]...";
+const USAGE: &str = "usage: signed-bundle-produce [--render] [--named] [--skolem-symbols N] (--goal N | --inputs | --goals) ROOT PATH FILE [ROOT PATH FILE]...";
 const FILE_BYTES: u64 = 1024 * 1024;
 
 enum Mode2 {
@@ -110,7 +113,7 @@ fn main() -> ExitCode {
             return ExitCode::from(64);
         }
     };
-    let options = match flags.options() {
+    let mut options = match flags.options() {
         Ok(options) => options,
         Err(message) => {
             eprintln!("usage: fang-v3-signed-bundle {FLAGS_USAGE} ... ({message})");
@@ -121,7 +124,19 @@ fn main() -> ExitCode {
     if render_only {
         arguments.remove(0);
     }
-    let mut limits = Limits::default();
+    // The checker's preparation: naming at the final threshold, the final replay limits and certificate cap.
+    let named = arguments.first().is_some_and(|flag| flag == "--named");
+    if named {
+        arguments.remove(0);
+        options.max_certificate_bytes = options
+            .max_certificate_bytes
+            .min(final_limits::CERTIFICATE_BYTES);
+    }
+    let mut limits = if named {
+        final_limits::replay_limits()
+    } else {
+        Limits::default()
+    };
     if arguments
         .first()
         .is_some_and(|flag| flag == "--skolem-symbols")
@@ -200,7 +215,17 @@ fn main() -> ExitCode {
             }
         }
         Mode2::Task(selection) => {
-            let (flat, prepared) = match prepare_bundle_task(&bundle, selection, &limits) {
+            let preparation = if named {
+                prepare_bundle_task_named(
+                    &bundle,
+                    selection,
+                    &limits,
+                    final_limits::NAMING_THRESHOLD,
+                )
+            } else {
+                prepare_bundle_task(&bundle, selection, &limits)
+            };
+            let (flat, prepared) = match preparation {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     eprintln!("error: {} {error:?}", error_kind(&error));
@@ -208,14 +233,7 @@ fn main() -> ExitCode {
                 }
             };
             // A goal is the selected conjecture, entered negated, or a negated_conjecture item.
-            let groups: Vec<fang_saturation::sine::Group> = prepared
-                .origins
-                .iter()
-                .map(|origin| fang_saturation::sine::Group {
-                    clauses: origin.clauses.clone(),
-                    goal: !origin.positive || origin.role == Role::NegatedConjecture,
-                })
-                .collect();
+            let groups = fang_saturation::sine::Groups::of(&prepared);
             match producer::run(
                 &flags,
                 &options,
@@ -250,6 +268,15 @@ fn main() -> ExitCode {
                     )));
                 }
                 V3::Internal(message) => return signed_error(SignedError::Internal(message)),
+                V3::SplitCandidate(text) => {
+                    if stdout.write_all(text.as_bytes()).is_err() {
+                        eprintln!("io: output failed");
+                        return ExitCode::from(74);
+                    }
+                    eprintln!("split-candidate: unchecked version-9 splitting certificate");
+                    return ExitCode::from(6);
+                }
+                V3::Saturated { given, active } => return producer::saturation_exit(given, active),
             }
         }
     };

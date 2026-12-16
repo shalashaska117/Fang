@@ -46,7 +46,7 @@ if [ "$role" = engine ]; then
     memory-search) hold=$(head -c 83886080 /dev/zero | tr '\0' x); sleep 5 ;;
     logs) head -c 20000 /dev/zero | tr '\0' x; echo; sleep 5 ;;
     sparse-log) truncate -s 1099511627776 /dev/stdout; sleep 5 ;;
-    fifo-log) rm stdout; mkfifo stdout; exit 0 ;;
+    fifo-log) mkfifo ROOT/stdout.fifo && mv ROOT/stdout.fifo stdout; exit 0 ;;
     orphan) sleep 5 & echo $! > child.pid
       echo unknown; echo 'queue exhausted after 0 clauses and 0 inference attempts' >&2; exit 2 ;;
     signal) kill -KILL $$ ;;
@@ -481,6 +481,8 @@ fn sparse_log_has_bounded_failure_accounting() {
     );
 }
 
+/// The engine replaces its stdout with a FIFO in one rename, so every poll sees the regular file or the FIFO.
+/// With rm then mkfifo, a poll between the two kills the engine before the FIFO exists.
 #[test]
 fn replaced_fifo_log_does_not_block_finalization() {
     let manifest = Fixture::new(false)

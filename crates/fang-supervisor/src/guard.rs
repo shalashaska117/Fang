@@ -6,8 +6,8 @@
 //! group, and waits for it. A SIGTERM, SIGINT, SIGHUP or SIGKILL ends the outer process with
 //! its default action (exit status 143 for SIGTERM). The worker watches its parent every
 //! `WATCH_INTERVAL`; when the parent is gone it sets the cancel token, runs the Forced hook
-//! once (unless the main path already finalized), and kills its whole process group, every
-//! stage child included, through /bin/kill.
+//! once (unless the main path already finalized), and kills the process groups of the lane
+//! children, then its own whole process group, every stage child included, through /bin/kill.
 //!
 //! ```ignore
 //! fn main() {
@@ -28,6 +28,7 @@ use std::time::Duration;
 use crate::procfs;
 use crate::run::CancelToken;
 use crate::status::Status;
+use crate::trace;
 
 /// The environment variable that marks the worker; its value is the outer process's PID.
 pub const MARKER: &str = "FANG_SUPERVISOR_GUARD";
@@ -68,11 +69,13 @@ pub fn run_outer() -> ! {
             std::process::exit(Status::Error.exit_code());
         }
     };
+    trace::mark("outer-spawn");
     let status = Command::new(executable)
         .args(std::env::args_os().skip(1))
         .env(MARKER, std::process::id().to_string())
         .process_group(0)
         .status();
+    trace::mark("outer-waited");
     match status {
         Ok(status) => std::process::exit(
             status
@@ -84,6 +87,22 @@ pub fn run_outer() -> ! {
             std::process::exit(Status::Error.exit_code());
         }
     }
+}
+
+/// Process groups besides the worker's own that the watcher kills with it: those of the lane children (`lane.rs`).
+static ADOPTED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+/// The adopted groups, locked. A lane launch holds the lock from its cancellation check until its child's group is
+/// adopted, and the watcher kills under it, so no child starts between the watcher's list and its kill.
+pub(crate) fn adopted() -> MutexGuard<'static, Vec<i32>> {
+    ADOPTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The group is gone; stop killing it.
+pub(crate) fn release_group(group: i32) {
+    adopted().retain(|other| *other != group);
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
@@ -138,7 +157,13 @@ impl Worker {
                             state.finalized = true;
                         }
                     }
+                    // The adopted groups first, under their lock: killing its own group ends the worker.
+                    let groups = adopted();
+                    for group in groups.iter() {
+                        procfs::kill_group(*group);
+                    }
                     procfs::kill_group(pid);
+                    drop(groups);
                     std::process::exit(Status::Forced.exit_code());
                 }
                 std::thread::sleep(WATCH_INTERVAL);

@@ -1,18 +1,15 @@
-# Roadmap
+# Roadmap after 0.1.0
 
-Version 3 covers TPTP CNF and FOF with equality, checked refutations and finite models, and TSTP output within the export scope described in [Usage](USAGE.md). Compiled Lean checking remains the default. Kernel replay is opt-in for supported refutations; the explicit unchecked mode labels its results.
+Fang 0.1.0 is the first release without an alpha suffix. The older `v0.1.0-alpha.1`, `v0.2.0-alpha.1` and `v0.3.0-alpha.1` tags remain available. Historical directories labelled `v4` refer to the development cycle that produced 0.1.0. The `v8` CLI profile and certificate versions have their own numbering.
 
-## Version 4
+## First-order reasoning
 
-The next version targets competitive first-order reasoning on FOF and CNF, including equality, unit equality and effectively propositional problems. Work includes broader strategy schedules, AVATAR splitting, learned selection, control of the passive clause set, lower runtime overhead and support for larger theories. Infinite-model satisfiability and the remaining signed-bundle refutation export gaps belong here.
+The next target is to solve more untyped CNF and FOF problems within the same resource limits as Vampire, including unit equality and effectively propositional problems. Compare elapsed time on common solves. Track checked results and complete documents separately so that faster unchecked search does not hide a regression in checking or export.
 
-Changes are evaluated against Vampire on fixed corpora with matching resource limits. Solved counts and timings on common solves are reported separately, with checking and requested output included.
+The [development samples](RESULTS.md) identify current gaps. Keep the held-out corpus separate until the schedule and comparison settings are frozen. Improve kernel coverage independently of competition timings.
 
-## Later versions
+## Later language support
 
-- Version 5: FNT and TFN, including typed first-order input without arithmetic.
-- Version 6: THF and SLH, for higher-order reasoning.
-- Version 7: TFA, typed first-order arithmetic.
-- Later work: SMT-LIB, arrays, datatypes and induction.
+The planned order is typed first-order problems without arithmetic, higher-order problems, then typed arithmetic. Untyped non-theorems already use the first-order model routes. SMT-LIB, arrays, datatypes and induction remain longer-term proposals. There are no release dates for these extensions. Checking arbitrary third-party proofs is outside the current plan.
 
-These are plans, not supported features. External proof checking through PRV/ProoVer is outside this roadmap. Unsupported input continues to receive an explicit refusal.
+See [open tasks](todo.md) for the individual changes and [capabilities](CAPABILITIES.md) for what works today.

@@ -27,6 +27,77 @@ dependencies = [
 ]
 
 [[package]]
+name = "fang-epr-core"
+version = "0.0.0"
+dependencies = [
+ "fang",
+ "fang-equality-inference-core",
+ "fang-models",
+ "fang-tptp-coverage-candidate",
+ "fang-tptp-expanded-integration",
+]
+
+[[package]]
+name = "fang-epr-kernel-generator"
+version = "0.0.0"
+dependencies = [
+ "fang",
+ "fang-binder-removal-core",
+ "fang-equality-inference-core",
+ "fang-fof-core",
+ "fang-quantified-fof-core",
+ "fang-skolem-core",
+ "fang-tptp-coverage-candidate",
+ "fang-tptp-roles",
+ "fang-tptp-signed-bundle",
+ "fang-tptp-signed-roles",
+]
+
+[[package]]
+name = "fang-epr-producer"
+version = "0.0.0"
+dependencies = [
+ "fang",
+ "fang-epr-core",
+ "fang-epr-signed",
+ "fang-equality-inference-core",
+ "fang-models",
+ "fang-tptp-coverage-candidate",
+ "fang-tptp-roles",
+ "fang-tptp-signed-bundle",
+ "fang-tptp-signed-roles",
+]
+
+[[package]]
+name = "fang-epr-provision"
+version = "0.0.0"
+dependencies = [
+ "fang-epr-runtime",
+ "fang-hash",
+ "fang-json",
+]
+
+[[package]]
+name = "fang-epr-runtime"
+version = "0.0.0"
+dependencies = [
+ "fang-hash",
+ "fang-supervisor",
+]
+
+[[package]]
+name = "fang-epr-signed"
+version = "0.0.0"
+dependencies = [
+ "fang",
+ "fang-epr-core",
+ "fang-models",
+ "fang-tptp-coverage-candidate",
+ "fang-tptp-roles",
+ "fang-tptp-signed-roles",
+]
+
+[[package]]
 name = "fang-equality-frontend"
 version = "0.0.0"
 dependencies = [
@@ -95,10 +166,19 @@ name = "fang-hash"
 version = "0.0.0"
 
 [[package]]
+name = "fang-infinite-models"
+version = "0.0.0"
+dependencies = [
+ "fang-models",
+ "fang-tptp-coverage-candidate",
+]
+
+[[package]]
 name = "fang-install"
 version = "0.0.0"
 dependencies = [
  "fang-axiom-audit",
+ "fang-epr-runtime",
  "fang-hash",
  "fang-json",
  "fang-launcher",
@@ -125,10 +205,16 @@ name = "fang-launcher"
 version = "0.0.0"
 dependencies = [
  "fang-axiom-audit",
+ "fang-epr-producer",
+ "fang-epr-runtime",
  "fang-hash",
+ "fang-infinite-models",
  "fang-json",
  "fang-kernel-workspace",
+ "fang-models",
+ "fang-saturation",
  "fang-supervisor",
+ "fang-ueq-completion",
 ]
 
 [[package]]
@@ -216,9 +302,11 @@ name = "fang-saturation"
 version = "0.0.0"
 dependencies = [
  "fang",
+ "fang-epr-producer",
  "fang-equality-inference-core",
  "fang-equality-paramodulation-core",
  "fang-equality-search",
+ "fang-models",
  "fang-tptp-bundle-v8",
  "fang-tptp-coverage-candidate",
  "fang-tptp-expanded-integration",
@@ -358,6 +446,14 @@ dependencies = [
  "fang-quantified-fof-core",
  "fang-skolem-core",
  "fang-tptp-roles",
+]
+
+[[package]]
+name = "fang-ueq-completion"
+version = "0.0.0"
+dependencies = [
+ "fang-models",
+ "fang-tptp-coverage-candidate",
 ]
 
 [[package]]

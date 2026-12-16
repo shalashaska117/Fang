@@ -145,7 +145,75 @@
       }
     },
     "note": "The modules of the pin it replaces plus the added ones; only the listed sources changed.",
-    "replaces_sha256": "8f77e642081fc8b283bd598696de09869070a013951d1cad5a10e691ca5a54de"
+    "replaces_sha256": "8f77e642081fc8b283bd598696de09869070a013951d1cad5a10e691ca5a54de",
+    "v4_array_store": {
+      "source_gate": "fang-v4-array-store-promotion-v1-20261114",
+      "previous_pin_sha256": "ec911d9b5c03ee964f35cdab65d4cca1153d4ab9462073ee2d6d54526d4d7efb",
+      "changed_modules": {
+        "Trace": {
+          "from": "e3d24d0546a798feee616e8866665c4cc53d0faec2711555f7af304cbc4fc394",
+          "to": "4113001c1087527fb0f0d5886ffd44c9b06b8fefb3128f85f6192816cfcbabed"
+        },
+        "OrderedTrace": {
+          "from": "42dc4036b4ec5f03d0618ec67d7843105c70e5f25d42463438d390a3ba44826b",
+          "to": "5844d3ea972bbfcd8c37ea71083b6ef0d2e9e7758922111f05f3ca963cdcc23d"
+        }
+      },
+      "scope": "Exact checker equivalence; kernel helper compatibility is validated separately."
+    },
+    "v4_utf8_comments": {
+      "source_gate": "fang-v4-runtime-integration-v1-20261114",
+      "previous_pin_sha256": "19e4200fe196058ff0645d81a1b019956c5510a89151e985fc5c9c2e71fc69fb",
+      "before_sha256": "17c7d59605eff1ebb9d9442eac656672343dc8d5c8250f24e6bf16a86745885e",
+      "after_sha256": "a84b5a2fade2c73a5e788b2f8b73c3cb50640aa5bedacece378bd11387e0077e",
+      "scope": "Lexer source pin only. Kernel UTF-8 input support requires separate qualification."
+    },
+    "v4_equality_factoring": {
+      "source_gate": "fang-v4-ef-retained-integration-v1-20261119",
+      "previous_pin_sha256": "d465abd885b6ca499bf5a1019685c68fc0c68d4ecfec5d4a501b9c510b2862e8",
+      "changed_modules": {
+        "EqualityOrderedCertificateInput": {
+          "from": "27db7a949bdf4fc43435d1b51153203e8d64e3e0336e7d023ab21c19845ddf6d",
+          "to": "04e13f808f7d5da030df6f7f8d5d8694e520d68d1a25dcdbb76b6607dfdfce4b"
+        },
+        "ExpandedEnvelope": {
+          "from": "fd59b12ebc8488e98343577ddc0900faf978ee220cddb2c230469b9d9211281c",
+          "to": "0428b53b3d2e6e8858b485131d2fda2aea55d677315299605a3e50ebfb86a09c"
+        },
+        "OrderedTrace": {
+          "from": "5844d3ea972bbfcd8c37ea71083b6ef0d2e9e7758922111f05f3ca963cdcc23d",
+          "to": "6deb7faebdec480a189418dd72e66d93c3e7eda9e15e34506800c794f5f11bf1"
+        }
+      },
+      "scope": "Equality factoring in the version-8 node parser and the ordered step. The kernel helpers must be rebuilt against these sources."
+    },
+    "v4_lean_cost": {
+      "source_gate": "fang-v4-lean-cost-integration-v1-20261119",
+      "previous_pin_sha256": "6dacab3c63ede72155b11ea3b245801a280ca58e250749cdb20e4d0f08d0ac59",
+      "changed_modules": {
+        "Skolem": {
+          "from": "961eeeb41aa19a882d9ccb82523be518a2848397ce1206573516880f1ec9abf3",
+          "to": "ed07f38937779528dbeebc4bc5622aa8d4f64c3b734ea74706ca6b4d453923e0"
+        },
+        "InputTransport": {
+          "from": "9485db42d927e79238de281b896fb7b1bba9afa7808fd3af9de448ee617e64e3",
+          "to": "bee9e2f54279f496af1d37e4a238e6dcb80d6431d1dfaa779c07d5ed8bcdf7e9"
+        },
+        "ExpandedArityTable": {
+          "from": "97b58c1c5d7bdec5164f7672273489e44f28daf5895ed62979e1a74bb011db05",
+          "to": "3ca0a328ea6f83574539d0092de5ea21a814934c0ddc8aadbd5f20ea78393c5a"
+        },
+        "ExpandedEnvelope": {
+          "from": "0428b53b3d2e6e8858b485131d2fda2aea55d677315299605a3e50ebfb86a09c",
+          "to": "780227aaa959f50f22149c71094f881100b3cbdfd46d2e7ce11eafb8cb58b4bb"
+        }
+      },
+      "added_modules": {
+        "FangFastSlice": "5b65322876c060c59c7a49b728dd76043e9a865fe6b5cacc5312c2e079162631",
+        "FangFastWellFormed": "290c9d84ec176af0c8d4140f97232c34ab9e35a37abe30e171dda0ca30b3e339"
+      },
+      "scope": "Lean-stage cost reductions: @[csimp] replacements proved equal to the original functions, and the modules that hold them. The kernel helpers must be rebuilt against these sources."
+    }
   },
   "roots": [
     "ArityTable",
@@ -224,7 +292,7 @@
     "EqualityLexing": "f740cfb25ffe0cdb604a830e6e145c0471e70adc286947c4b54e4f5db3c8dbe6",
     "EqualityLiteralGrammar": "5fce57bf62fb0b7a1984d85081f3b3def45412f8900cf55d555e8f02401176a8",
     "EqualityNamedSource": "9df547375c57191a4c719d2e9e77c83bbcaecf4310f2244818f4bcf6b8ed80d1",
-    "EqualityOrderedCertificateInput": "27db7a949bdf4fc43435d1b51153203e8d64e3e0336e7d023ab21c19845ddf6d",
+    "EqualityOrderedCertificateInput": "04e13f808f7d5da030df6f7f8d5d8694e520d68d1a25dcdbb76b6607dfdfce4b",
     "EqualityOriginalCertificate": "b0eabeee8175752911d82acf6adacc5dc7bd75173ca6996106a69a855eab26cf",
     "EqualityOriginalCertificateInput": "1cc26143dc59636e4183cf50662f5130aa2992e85a000245d233c572c347c0b8",
     "EqualityOriginalReplay": "ee28917d15cad567ee2e967dd031a72add5973769ce231021e4856b3b211f299",
@@ -247,10 +315,10 @@
     "EqualitySourceInput": "5768e1cadf5e8841589e8b57577e4da93817de00d138241715f0c9e81ae61a7a",
     "EqualityTermGrammar": "fed8a290f989376657b023af9d6ef0fb708232685b53d40fbbec9e6ebc3fdf39",
     "ExistentialExtension": "efe3ceaa4ea46f1fd89f9206f78f4aeb9ef32d8ada95adb2dd2dd2f4717d6946",
-    "ExpandedArityTable": "97b58c1c5d7bdec5164f7672273489e44f28daf5895ed62979e1a74bb011db05",
+    "ExpandedArityTable": "3ca0a328ea6f83574539d0092de5ea21a814934c0ddc8aadbd5f20ea78393c5a",
     "ExpandedBounds": "b4cf7505d1444ee38fa3018a44ca2f1c363f7ddc23597132e6c84f63271fce25",
     "ExpandedCertificate": "330b86a4e79f41e88909007a7c9f9327378f0a3c5fdddd5689d1f6e7a289fb3e",
-    "ExpandedEnvelope": "fd59b12ebc8488e98343577ddc0900faf978ee220cddb2c230469b9d9211281c",
+    "ExpandedEnvelope": "780227aaa959f50f22149c71094f881100b3cbdfd46d2e7ce11eafb8cb58b4bb",
     "ExpandedFofInput": "4d7295e9eb39b2ca79e5f6a694d213e3ac51b933de933ea67b7437c801a0a5cf",
     "ExpandedLiteral": "865de00630954313f01d8c3fd9795f86065a997a2393416571a6579648fb6284",
     "ExpandedReplay": "e95d68dcce029daa3611aca2d6e81e3cf4c7cfae4fdaa58876e124ddd2f3fb87",
@@ -319,7 +387,7 @@
     "GroundFormula": "f1f7d42e5247c48623ca26f24e7c5833c3e22104d886865b9bd2c3db1ea7cc72",
     "Groundness": "8f5417e140faff99267a0e8b0b010afc285f12fd89fbfd8c2dc0523a732750d9",
     "InputScope": "0d2dd6a49d684fa1ada3f4f6dc5600afebe07d73dc74ac1172b1ca28984da609",
-    "InputTransport": "9485db42d927e79238de281b896fb7b1bba9afa7808fd3af9de448ee617e64e3",
+    "InputTransport": "bee9e2f54279f496af1d37e4a238e6dcb80d6431d1dfaa779c07d5ed8bcdf7e9",
     "Introduce": "33abbd3266c957595d3cd4b9aedb1fd6c31322dc63049eb99f33596a9730fae5",
     "InverseClause": "edc85cdfb181250e43c79c8af36f325eafd169541e981e0a68ca5d21398edbc6",
     "InverseLiteral": "656f97a8df379d27c34289a028455b76b5d16cc3217bdd9ff0bd0bdcd5846902",
@@ -333,7 +401,7 @@
     "NormalizedReady": "551566a1e678ab90ae8b028e30cc09aefd2353d002e496eb21f7765dc4cc6412",
     "OrderedPath": "3a1ad65d2e7b7bb1443d4c91417c1ce672fbab806efe35ec012c04d976174d37",
     "OrderedRule": "76a5147c90c3e58f358106f7269af09f91ae7d384b6b74ad5c57d9ed6d51bc96",
-    "OrderedTrace": "42dc4036b4ec5f03d0618ec67d7843105c70e5f25d42463438d390a3ba44826b",
+    "OrderedTrace": "6deb7faebdec480a189418dd72e66d93c3e7eda9e15e34506800c794f5f11bf1",
     "OriginalInput": "8ac905268a04a42e81a4546ad39664b5b49bff2fc7328bca4c0b5603387c625b",
     "OriginalReplay": "4e816dfa834500fe92da12041a0483f3595b58d1460650af7ea1d38f3388d7cf",
     "OutputIntervals": "9791568c0ddc7f1e0e931f5b9d678cc4ce0ebe01dfd9de56a9d3837768db3987",
@@ -390,7 +458,7 @@
     "ScopedRepresentation": "78c7a95874223557804c4deb617e0b4b8fc706738f57be1b0c0e0745e7927405",
     "SemanticModel": "c3fe3bf9b7991f1a86c5421e1c9ae8a76d8e739a6d6450c5853a7a9108049210",
     "SignatureInventory": "a90b551501df80e0bc4980fb9a95c7129f00b9135ae8ff3ca176124e07207189",
-    "Skolem": "961eeeb41aa19a882d9ccb82523be518a2848397ce1206573516880f1ec9abf3",
+    "Skolem": "ed07f38937779528dbeebc4bc5622aa8d4f64c3b734ea74706ca6b4d453923e0",
     "SkolemModel": "ac6897dc154f0db4aa11ffa1067c2a4e3b3f48a08fb513a94640489988f6dfc1",
     "SkolemRemovalMap": "ddbed931765e50a80794b9faab1a2f4eed8cfaada980dfa4cce3e96dab2d82b6",
     "SubstituteCapture": "deff50a22efe38479d25aa2191526fc026106fa9be322df9fc0dc7bf1ac21008",
@@ -402,8 +470,8 @@
     "SubstituteTerm": "2a51136758337d11578ced81214b2fe2b18a42d3c91394fd69fcb00e6b3a0abb",
     "Substitution": "c4f042cb1772687659b2e34a37ac2b8909608cb90fbd4543d7e31915332fc5b7",
     "SymbolBounds": "f9b7d97ec3b29a478fa919f036652abe4990a5936ac616e3f11316c577275e89",
-    "TptpLexical": "17c7d59605eff1ebb9d9442eac656672343dc8d5c8250f24e6bf16a86745885e",
-    "Trace": "e3d24d0546a798feee616e8866665c4cc53d0faec2711555f7af304cbc4fc394",
+    "TptpLexical": "a84b5a2fade2c73a5e788b2f8b73c3cb50640aa5bedacece378bd11387e0077e",
+    "Trace": "4113001c1087527fb0f0d5886ffd44c9b06b8fefb3128f85f6192816cfcbabed",
     "Transform": "408bf826f39c79a506990161cd324ce50b76d154494ff49b072f8639240f1f6f",
     "TransformArities": "1cf05266d089d2792b992ab7206b889349e596c35aaf5327060bb323eb8ea1d8",
     "TransformArityBranches": "2fd29623fec04b96df911cec1a2f5b3a469cac44c8b658d2100fec8c9284e904",
@@ -418,6 +486,8 @@
     "TupleWitness": "55b3ff4e10fbfbc50ad0e642f5d27bee0b72329ed97592bfc655bab8f78b7ff6",
     "UniversalPrefix": "2c09151337e7c5ad4baf5d37106cd038af20dc40cc984aee307a83645d27f7cd",
     "UniversalStack": "4f40a6251abc8647bc3c5e0738b24e1a62797872c8057880fa466425c2d55b77",
-    "ValidationDeclarations": "a5906c48bc0bbf8d4dc87f5913f4e7dc32119cd495d2ef77ccad54dff8b47e22"
+    "ValidationDeclarations": "a5906c48bc0bbf8d4dc87f5913f4e7dc32119cd495d2ef77ccad54dff8b47e22",
+    "FangFastSlice": "5b65322876c060c59c7a49b728dd76043e9a865fe6b5cacc5312c2e079162631",
+    "FangFastWellFormed": "290c9d84ec176af0c8d4140f97232c34ab9e35a37abe30e171dda0ca30b3e339"
   }
 }

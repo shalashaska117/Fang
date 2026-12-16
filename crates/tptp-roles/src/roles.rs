@@ -50,23 +50,20 @@ impl Role {
         })
     }
 
-    /// No role without an implemented input meaning is silently used as an axiom.
+    /// No role without an implemented input meaning is silently used as an axiom. An assumption is a
+    /// premise, as the Lean assumption frame reads it; results that may depend on one say so.
     pub fn input_class(self, offset: usize) -> Result<InputClass, Error> {
         match self {
             Self::Axiom
             | Self::Hypothesis
             | Self::Definition
+            | Self::Assumption
             | Self::Lemma
             | Self::Theorem
             | Self::Corollary => Ok(InputClass::Premise),
             Self::Conjecture => Ok(InputClass::Goal),
             Self::NegatedConjecture => Ok(InputClass::AlreadyNegated),
             Self::Unknown => Err(error(ErrorKind::InvalidInput, offset, "unknown input role")),
-            Self::Assumption => Err(error(
-                ErrorKind::Unsupported,
-                offset,
-                "assumption discharge is not implemented",
-            )),
             Self::Plain | Self::Type | Self::Interpretation | Self::Logic => Err(error(
                 ErrorKind::Unsupported,
                 offset,

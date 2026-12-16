@@ -142,6 +142,22 @@ pub(crate) fn owned_unreaped(
     owned
 }
 
+/// `root` and its parent-PID descendants that the table lists, zombies included.
+pub(crate) fn tree(table: &HashMap<i32, Entry>, root: i32) -> HashSet<i32> {
+    let mut members: HashSet<i32> = HashSet::from([root]);
+    let mut frontier = members.clone();
+    while !frontier.is_empty() {
+        let next: HashSet<i32> = table
+            .iter()
+            .filter(|(other, entry)| frontier.contains(&entry.ppid) && !members.contains(other))
+            .map(|(other, _)| *other)
+            .collect();
+        members.extend(next.iter().copied());
+        frontier = next;
+    }
+    members
+}
+
 /// SIGKILL through /bin/kill to the given PIDs, each still the process it was (same start time).
 pub(crate) fn kill_verified(targets: &[(i32, u64)]) {
     let pids: Vec<String> = targets

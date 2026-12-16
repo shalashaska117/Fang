@@ -1,0 +1,1 @@
+fof(a,axiom,p(a)).fof(g1,conjecture,p(b)).fof(g2,conjecture,(q(a)|~q(a))).

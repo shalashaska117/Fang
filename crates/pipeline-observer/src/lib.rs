@@ -18,6 +18,9 @@ use observer::{Event, ObservationError, Observer};
 pub struct Limits {
     pub input: InputLimits,
     pub preprocessing: fang_skolem_core::Limits,
+    /// Optional width for normalized source CNF. Other callers keep the
+    /// raw clause cap shared with the FOF clausifier.
+    pub normalized_cnf_width: Option<usize>,
     /// Wrapper iterations and generated-name collision attempts.
     pub max_bookkeeping_operations: usize,
     /// Total bytes in fresh function names, excluding original source names.
@@ -29,6 +32,7 @@ impl Default for Limits {
         Self {
             input: InputLimits::default(),
             preprocessing: fang_skolem_core::Limits::default(),
+            normalized_cnf_width: None,
             max_bookkeeping_operations: 1_000_000,
             max_generated_name_bytes: 1 << 20,
         }
@@ -43,6 +47,20 @@ pub enum Error {
     Clausification(fang_fof_core::Error),
     Resource(&'static str),
     Internal(&'static str),
+}
+
+impl Error {
+    /// Only exhaustion of the shared clausification credits can justify
+    /// retrying with the native checker's per-declaration accounting.
+    pub fn exhausted_clausification_budget(&self) -> bool {
+        use fang_fof_core::{Error as CnfError, Resource};
+        matches!(
+            self,
+            Self::Clausification(CnfError::Resource(
+                Resource::StoredNodes | Resource::Operations
+            ))
+        )
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -83,6 +101,28 @@ pub struct Prepared {
 enum SourceBody {
     Cnf(Clause),
     Fof,
+}
+
+fn output_clause(
+    clause: &Clause,
+    caps: &ClauseLimits,
+    normalized_width: Option<usize>,
+    statistics: &mut Statistics,
+) -> Result<Clause, Error> {
+    if normalized_width.is_none() && clause.len() > caps.max_literals_per_clause {
+        return Err(Error::Resource("output clause width cap"));
+    }
+    statistics.raw_output_literals = add(
+        statistics.raw_output_literals,
+        clause.len(),
+        caps.max_literals,
+        "total output literal cap",
+    )?;
+    let distinct = deduplicate(clause);
+    if normalized_width.is_some_and(|width| distinct.len() > width) {
+        return Err(Error::Resource("output clause width cap"));
+    }
+    Ok(distinct)
 }
 
 fn add(value: usize, count: usize, cap: usize, message: &'static str) -> Result<usize, Error> {
@@ -291,6 +331,10 @@ fn prepare_impl<O: Observer>(
     let caps = clause_limits(limits);
     for (declaration, (name, body)) in sources.into_iter().enumerate() {
         tick(&mut statistics, limits)?;
+        let cnf_width = match &body {
+            SourceBody::Cnf(_) => limits.normalized_cnf_width,
+            SourceBody::Fof => None,
+        };
         let output = match body {
             SourceBody::Cnf(clause) => vec![clause],
             SourceBody::Fof => {
@@ -364,17 +408,9 @@ fn prepare_impl<O: Observer>(
             if clauses.len() >= caps.max_clauses {
                 return Err(Error::Resource("total output clause cap").into());
             }
-            if clause.len() > caps.max_literals_per_clause {
-                return Err(Error::Resource("output clause width cap").into());
-            }
-            statistics.raw_output_literals = add(
-                statistics.raw_output_literals,
-                clause.len(),
-                caps.max_literals,
-                "total output literal cap",
-            )?;
+            let distinct = output_clause(&clause, &caps, cnf_width, &mut statistics)?;
             clause_names.push(format!("{name}_{declaration}_{local_clause}"));
-            clauses.push(deduplicate(&clause));
+            clauses.push(distinct);
             origins.push(Origin {
                 declaration,
                 local_clause,

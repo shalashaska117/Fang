@@ -2,13 +2,14 @@
 //! The Supervisor of supervisor.py: deadline, cancellation, sampled tree RSS, artifact bytes,
 //! and one bounded child per stage with its record.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -20,6 +21,7 @@ use crate::io::{Fault, Snapshot, read_regular};
 use crate::limits::Limits;
 use crate::procfs::{self, kill_verified, owned, owned_unreaped, process_table, process_times};
 use crate::status::{Failure, Status};
+use crate::trace;
 
 /// The entries of one directory, as tree_bytes lists them.
 pub(crate) type Listing = Box<dyn Iterator<Item = std::io::Result<PathBuf>>>;
@@ -98,7 +100,7 @@ impl Environment {
             .map(|(name, value)| (name.as_str(), value.as_str()))
     }
 
-    fn approved(&self) -> bool {
+    pub(crate) fn approved(&self) -> bool {
         self.entries
             .iter()
             .all(|(name, _)| ENVIRONMENT_KEYS.contains(&name.as_str()))
@@ -230,7 +232,7 @@ impl StageRecord {
         Value::Object(object)
     }
 
-    fn set_hash(&mut self, stdout: bool, status: &str) {
+    pub(crate) fn set_hash(&mut self, stdout: bool, status: &str) {
         let slot = if stdout {
             &mut self.stdout_hash_status
         } else {
@@ -281,15 +283,46 @@ pub struct Supervisor {
     /// The descriptors every child inherits, taken when the supervisor starts (DESIGN.md,
     /// "Inherited descriptors"); a run record writes them with `inherited_descriptors_json`.
     pub inherited_descriptors: Vec<procfs::InheritedDescriptor>,
-    pid: i32,
+    pub(crate) pid: i32,
     /// Process groups whose members other than this process are owned.
     groups: Vec<i32>,
     /// This process leads its group (the guard's worker): children join the group.
-    leader: bool,
+    pub(crate) leader: bool,
+    /// The lane beside the main stages (`lane.rs`), if one was started.
+    pub(crate) lane: Option<crate::lane::State>,
+    /// A lane stop request may end the main stage that runs.
+    pub(crate) stoppable: bool,
+    /// The main stages a lane stop request ended.
+    pub(crate) lane_stops: u64,
 }
 
 fn seconds(value: f64) -> Duration {
     Duration::try_from_secs_f64(value.max(0.0)).unwrap_or(Duration::MAX)
+}
+
+/// The shortest wait between two looks at whether a stage child has exited.
+const EXIT_LOOK_MIN: Duration = Duration::from_micros(100);
+
+/// Sleep until `until`, looking at whether `child` has exited at intervals of an eighth of its age
+/// (at least `EXIT_LOOK_MIN`), so a short child's exit is seen within a fraction of its run time
+/// and a long one adds few wake-ups. Only `try_wait` runs between the looks; the child is reaped
+/// here, on the supervising thread, as before.
+fn wait_for_exit(
+    child: &mut Child,
+    spawned: Instant,
+    until: Instant,
+) -> std::io::Result<Option<ExitStatus>> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let now = Instant::now();
+        if now >= until {
+            return Ok(None);
+        }
+        let step = (now.duration_since(spawned) / 8).max(EXIT_LOOK_MIN);
+        std::thread::sleep(step.min(until - now));
+    }
 }
 
 impl Supervisor {
@@ -314,6 +347,9 @@ impl Supervisor {
             pid,
             groups: if leader { vec![pid] } else { Vec::new() },
             leader,
+            lane: None,
+            stoppable: false,
+            lane_stops: 0,
         })
     }
 
@@ -375,7 +411,7 @@ impl Supervisor {
     /// Sampled RSS of this process and its owned processes, in KiB; MemoryOut above the limit.
     pub fn memory(&mut self) -> Result<u64, Failure> {
         let table = process_table();
-        let mut members = owned(&table, self.pid, &self.groups);
+        let mut members = owned(&table, self.pid, &self.all_groups());
         members.insert(self.pid);
         let total: u64 = members
             .iter()
@@ -479,14 +515,33 @@ impl Supervisor {
         self.owned_pids(false)
     }
 
+    /// The owned groups, with a running lane child's own group outside the guard's worker.
+    fn all_groups(&self) -> Vec<i32> {
+        let mut groups = self.groups.clone();
+        if let Some((_, Some(group))) = self.lane.as_ref().and_then(crate::lane::State::child) {
+            groups.push(group);
+        }
+        groups
+    }
+
+    /// Drop the running lane child's parent-PID tree from a view of the main stage's processes.
+    fn without_lane(&self, table: &HashMap<i32, procfs::Entry>, view: &mut HashSet<i32>) {
+        if let Some((child, _)) = self.lane.as_ref().and_then(crate::lane::State::child) {
+            for pid in procfs::tree(table, child) {
+                view.remove(&pid);
+            }
+        }
+    }
+
     /// The owned processes with their start times; `unreaped` also lists zombies not yet reaped.
     fn owned_pids(&self, unreaped: bool) -> Vec<(i32, u64)> {
         let table = process_table();
-        let view = if unreaped {
+        let mut view = if unreaped {
             owned_unreaped(&table, self.pid, &self.groups)
         } else {
             owned(&table, self.pid, &self.groups)
         };
+        self.without_lane(&table, &mut view);
         let mut pids: Vec<(i32, u64)> = view
             .into_iter()
             .map(|pid| (pid, table[&pid].start))
@@ -498,8 +553,13 @@ impl Supervisor {
     /// Kill every owned process (identity checked), reap the child, and wait up to 1 s for the rest.
     /// The PIDs returned are those owned at the start, zombies not yet reaped included, as Python
     /// recorded them; the wait is for the living ones only, since without a subreaper an orphaned
-    /// zombie is reaped by init, not here.
-    fn cleanup(&mut self, child: &mut Child) -> Result<Vec<i32>, Failure> {
+    /// zombie is reaped by init, not here. `quiet` says that the child has been reaped and the scan
+    /// after its exit found no owned process, alive or unreaped: nothing owned is left to start
+    /// another, so the result is the empty list these scans would give again, and they are skipped.
+    fn cleanup(&mut self, child: &mut Child, quiet: bool) -> Result<Vec<i32>, Failure> {
+        if quiet {
+            return Ok(Vec::new());
+        }
         let first = self.owned_pids(true);
         kill_verified(&first);
         let _ = child.wait();
@@ -523,9 +583,32 @@ impl Supervisor {
         }
     }
 
+    /// Between stages: kill every owned process still alive, identity checked, and wait up to 1 s for them.
+    pub(crate) fn kill_leftovers(&mut self) {
+        let limit = Instant::now() + Duration::from_secs(1);
+        loop {
+            let left = self.owned_now();
+            if left.is_empty() || Instant::now() >= limit {
+                return;
+            }
+            kill_verified(&left);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// How many main stages a lane stop request ended (`lane.rs`).
+    pub fn lane_stops(&self) -> u64 {
+        self.lane_stops
+    }
+
+    /// Count a stoppable stage the caller did not start because the lane had already asked for a stop.
+    pub fn record_lane_stop(&mut self) {
+        self.lane_stops += 1;
+    }
+
     /// No owned process alive, and every snapshot unchanged; required before any positive status.
     pub fn confirm_clean(&mut self, stage: &str, snapshots: &[&Snapshot]) -> Result<Clean, Fault> {
-        if !self.owned_now().is_empty() {
+        if !owned(&process_table(), self.pid, &self.all_groups()).is_empty() {
             return Err(Failure::new(
                 Status::Error,
                 "An owned process is alive before a positive status",
@@ -542,6 +625,7 @@ impl Supervisor {
     /// supervisor.run, step for step. The record is appended to `records` in every case after
     /// the stage directory exists.
     pub fn run(&mut self, stage: &Stage<'_>) -> Result<StageOutput, Fault> {
+        trace::mark_with("stage-begin", stage.name);
         self.check(stage.name, 0.15)?;
         let stdout_limit = stage.stdout_limit.unwrap_or(self.limits.log_bytes);
         std::fs::DirBuilder::new()
@@ -580,6 +664,7 @@ impl Supervisor {
         let mut identities: [Option<(u64, u64)>; 2] = [None, None];
         let mut peak = 0u64;
         let mut failure: Option<Fault> = None;
+        let mut quiet = false;
         let attempt = self.supervise(
             stage,
             &stdout_path,
@@ -591,7 +676,7 @@ impl Supervisor {
             &mut peak,
         );
         match attempt {
-            Ok(()) => {}
+            Ok(none_owned) => quiet = none_owned,
             Err(Fault::Failure(error)) => {
                 record.classification = error.status.name().to_owned();
                 failure = Some(error.into());
@@ -602,9 +687,10 @@ impl Supervisor {
                 failure = Some(Failure::new(Status::Error, reason, stage.name).into());
             }
         }
+        trace::mark_with("stage-supervised", stage.name);
         // Python's finally block.
         if let Some(process) = child.as_mut() {
-            match self.cleanup(process) {
+            match self.cleanup(process, quiet) {
                 Ok(pids) => record.terminated_owned_pids = Some(pids),
                 Err(error) => {
                     record.classification = "Error".to_owned();
@@ -621,6 +707,7 @@ impl Supervisor {
             let group = process.id() as i32;
             self.groups.retain(|other| *other != group);
         }
+        trace::mark_with("stage-cleaned", stage.name);
         record.elapsed_seconds = started.elapsed().as_secs_f64();
         record.peak_adapter_tree_rss_kib = peak;
         let after = process_times()?;
@@ -732,6 +819,7 @@ impl Supervisor {
             }
         }
         self.records.push(record.clone());
+        trace::mark_with("stage-logs-hashed", stage.name);
         if let Some(failure) = failure {
             return Err(failure);
         }
@@ -755,7 +843,9 @@ impl Supervisor {
         fault
     }
 
-    /// The try block of supervisor.run: launch, then poll until the child exits.
+    /// The try block of supervisor.run: launch, then check at each poll interval until the child
+    /// exits; between the checks `wait_for_exit` ends the wait soon after the exit. Returns whether
+    /// the scan after the exit found no owned process, alive or unreaped.
     #[allow(clippy::too_many_arguments)]
     fn supervise(
         &mut self,
@@ -767,7 +857,7 @@ impl Supervisor {
         child: &mut Option<Child>,
         identities: &mut [Option<(u64, u64)>; 2],
         peak: &mut u64,
-    ) -> Result<(), Fault> {
+    ) -> Result<bool, Fault> {
         let stdout = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -809,15 +899,26 @@ impl Supervisor {
             .stdout(stdout)
             .stderr(stderr)
             .process_group(if self.leader { self.pid } else { 0 });
+        trace::mark_with("stage-spawn", stage.name);
         let process = command.spawn().map_err(Fault::at(Path::new(program)))?;
+        trace::mark_with("stage-spawned", stage.name);
         record.pid = Some(process.id());
         if !self.leader {
             self.groups.push(process.id() as i32);
         }
-        *child = Some(process);
-        let process = child.as_mut().expect("just set");
+        let process = child.insert(process);
+        let spawned = Instant::now();
+        let maximum_poll = seconds(self.limits.poll_seconds);
+        let mut poll = maximum_poll.min(Duration::from_millis(1));
         loop {
             self.check(stage.name, 0.15)?;
+            self.tend_lane()?;
+            if self.main_stop_requested() {
+                self.lane_stops += 1;
+                return Err(
+                    Failure::new(Status::Timeout, crate::lane::LANE_STOP, stage.name).into(),
+                );
+            }
             *peak = (*peak).max(self.memory()?);
             self.tree_bytes(stage.run_root)?;
             if std::fs::metadata(stdout_path)
@@ -836,17 +937,20 @@ impl Supervisor {
                 )
                 .into());
             }
-            if let Some(status) = process.try_wait()? {
+            let now = Instant::now();
+            let left = self.deadline.saturating_duration_since(now);
+            let until = now + poll.min(left.max(Duration::from_millis(1)));
+            if let Some(status) = wait_for_exit(process, spawned, until)? {
+                trace::mark_with("stage-reaped", stage.name);
                 record.exit_code = exit_code(status);
                 break;
             }
-            let left = self.deadline.saturating_duration_since(Instant::now());
-            std::thread::sleep(
-                seconds(self.limits.poll_seconds).min(left.max(Duration::from_millis(1))),
-            );
+            poll = poll.saturating_mul(2).min(maximum_poll);
         }
         let table = process_table();
-        if !owned(&table, self.pid, &self.groups).is_empty() {
+        let mut left = owned(&table, self.pid, &self.groups);
+        self.without_lane(&table, &mut left);
+        if !left.is_empty() {
             return Err(Failure::new(
                 Status::Error,
                 "Child exited with live descendants",
@@ -860,7 +964,9 @@ impl Supervisor {
             _ => "nonzero-exit",
         }
         .to_owned();
-        Ok(())
+        let mut rest = owned_unreaped(&table, self.pid, &self.groups);
+        self.without_lane(&table, &mut rest);
+        Ok(rest.is_empty())
     }
 }
 
@@ -912,6 +1018,28 @@ mod tests {
             Fault::Os(error) | Fault::OsAt(error, _) => error.kind(),
             other => panic!("expected an OSError, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn waiting_for_an_exit_stops_at_its_limit_and_reaps_the_child() {
+        use std::time::{Duration, Instant};
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("0.2")
+            .spawn()
+            .unwrap();
+        let spawned = Instant::now();
+        let until = spawned + Duration::from_millis(20);
+        assert!(
+            super::wait_for_exit(&mut child, spawned, until)
+                .unwrap()
+                .is_none()
+        );
+        assert!(Instant::now() >= until);
+        let until = spawned + Duration::from_secs(30);
+        let status = super::wait_for_exit(&mut child, spawned, until).unwrap();
+        assert!(status.is_some_and(|status| status.success()));
+        assert!(Instant::now() < until);
+        assert!(child.try_wait().unwrap().is_some());
     }
 
     #[test]

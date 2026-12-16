@@ -53,13 +53,18 @@ fn two(body: &str) -> String {
 
 #[test]
 fn formula_nodes_count_per_formula() {
-    // About 6,000 nodes each: over the default bound of 10,000 together, under it apart.
-    let text = two(&grouped_conjunction(3_000));
-    let parsed = parse(text.as_bytes(), &shallow()).unwrap();
-    assert!(parsed.statistics.formula_nodes > 10_000);
-    let one = format!("fof(a,axiom,{}).", grouped_conjunction(6_000));
+    // Keep the depth guard above the 200 groups and their internal conjunctions.
+    let limits = Limits {
+        max_formula_depth: 300,
+        ..Limits::default()
+    };
+    let atoms = limits.max_formula_nodes / 2;
+    let text = two(&grouped_conjunction(atoms));
+    let parsed = parse(text.as_bytes(), &limits).unwrap();
+    assert_eq!(parsed.statistics.formula_nodes, 2 * (2 * atoms - 1));
+    let one = format!("fof(a,axiom,{}).", grouped_conjunction(atoms + 1));
     assert_eq!(
-        parse(one.as_bytes(), &shallow()).unwrap_err().kind,
+        parse(one.as_bytes(), &limits).unwrap_err().kind,
         ErrorKind::ResourceLimit
     );
 }

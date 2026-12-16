@@ -1,0 +1,1 @@
+fof(a,axiom,p(a)).cnf(g,negated_conjecture,~p(a)).

@@ -12,12 +12,15 @@
 use fang_json::{Object, ParseLimits, Value};
 
 use super::certificate::{
-    certificate_constructor, exact_string, frontend_tokens, lexer_parts, node_equations, quote,
+    certificate_constructor, exact_string, frontend_tokens, lexer_parts,
+    node_equations_v4 as node_equations, quote,
 };
 use super::emit::term_value;
 use super::recipe::{HEADER, Recipe, build as recipe_build, module};
 use super::validate::hex;
-use super::{Modules, Outcome, Refusal, json_string, list_text, py, rejected, require};
+use super::{
+    Modules, Outcome, Refusal, json_string, lean_string_literal, list_text, py, rejected, require,
+};
 
 const INTEGRATION: &str = "Fang.TptpCandidate.FullFof.Integration";
 const SATISFIABLE: &str = "Fang.TptpCandidate.FullFof.CnfBoolean.BytesSatisfiable";
@@ -130,10 +133,10 @@ fn remove_theorem(text: &str, name: &str) -> Outcome<String> {
     Ok(lines.join("\n"))
 }
 
-/// `endpoint(source, certificate)`: the exact sealed bytes and the native checker's parameters.
-fn endpoint(source: &str, certificate: &str) -> Outcome<String> {
-    let text = json_string(source)?;
-    let proof = json_string(certificate)?;
+/// `endpoint(source, certificate)`: the exact sealed bytes and the native checker's parameters. `text` is the
+/// source's Lean literal from `lean_string_literal`; the certificate is written the same way.
+fn endpoint(text: &str, certificate: &str) -> Outcome<String> {
+    let proof = lean_string_literal(certificate)?;
     let body = format!(
         "theorem actual_sealed_acceptance : {INTEGRATION}.accepts {text}.toUTF8.data.toList {MAXIMUM_BYTES} {proof} replayLimits 100000#usize 256#usize = .ok () := certificate_accepts\ntheorem actual_original_bytes_unsat : ¬ {SATISFIABLE}\n    {text}.toUTF8.data.toList {MAXIMUM_BYTES} := original_bytes_unsat\n"
     );
@@ -327,10 +330,16 @@ fn build(
     witness: Value,
     recipe: Recipe,
 ) -> Outcome<(Modules, Vec<Vec<String>>)> {
+    // The source may hold UTF-8 in comments; Lean's decoder decides which bytes it accepts. It must be valid
+    // UTF-8 so that its string literal is lossless, and the certificate stays ASCII.
+    let Ok(source_text) = std::str::from_utf8(source) else {
+        return Err(rejected("UTF-8 source and ASCII certificate required"));
+    };
     require(
-        source.is_ascii() && certificate.is_ascii(),
-        "ASCII pair required",
+        certificate.is_ascii(),
+        "UTF-8 source and ASCII certificate required",
     )?;
+    let source_literal = lean_string_literal(source_text)?;
     // Only a structural guard: the version and marker are checked by decodeV8 inside Lean.
     require(
         certificate.starts_with(b"(fang-proof "),
@@ -458,8 +467,8 @@ fn build(
     )?;
     let front = format!(
         "set_option cbv.maxSteps 200000000\ndef bytes : List UInt8 := {}.toUTF8.data.toList\ndef certificateBytes : String := {}\ndef decoded : Fang.QuantifiedEqualityFrontend.Encoding.Encoded := {literal}\ntheorem front_map : ({INTEGRATION}.decodeNumeric bytes {MAXIMUM_BYTES}).map {INTEGRATION}.legacyInput = .ok decoded := by cbv\ntheorem front : ∃ numeric, {INTEGRATION}.decodeNumeric bytes {MAXIMUM_BYTES} = .ok numeric ∧\n    {INTEGRATION}.legacyInput numeric = decoded := by\n  have mapped := front_map\n  cases run : {INTEGRATION}.decodeNumeric bytes {MAXIMUM_BYTES} with\n  | error failure => simp [run, Except.map] at mapped\n  | ok numeric => exact ⟨numeric, rfl, by simpa [run, Except.map] using mapped⟩\n",
-        json_string(&String::from_utf8_lossy(source))?,
-        json_string(&String::from_utf8_lossy(certificate))?
+        source_literal,
+        lean_string_literal(&String::from_utf8_lossy(certificate))?
     );
     modules.set(
         "EqInstanceDecoded",
@@ -506,6 +515,19 @@ fn build(
         encoded = encoded.replace(old, &new);
     }
     encoded = encoded.replace(RECIPE_FINISH, FINISH);
+    // Constant axioms encode by simp alone (`Built::constant_axioms`); the finishing tactic would never run, and
+    // the unused-tactic and unreachable-tactic linters would report it.
+    if built.constant_axioms {
+        let axioms = encoded
+            .split("\ntheorem ")
+            .find(|part| part.starts_with("axioms_eq "))
+            .unwrap_or_default();
+        require(
+            encoded.matches(FINISH).count() == 1 && axioms.matches(FINISH.trim_end()).count() == 1,
+            "Version-7 constant axiom encoding shape differs",
+        )?;
+        encoded = encoded.replace(FINISH, "");
+    }
     modules.set("EqInstanceEncoded", encoded);
     // An empty clause encodes by simp alone; the recipe's finishing rfl would only add a linter warning.
     for name in modules.names() {
@@ -604,10 +626,7 @@ fn build(
     );
     modules.set(
         "EqInstanceFixedAudit",
-        endpoint(
-            &String::from_utf8_lossy(source),
-            &String::from_utf8_lossy(certificate),
-        )?,
+        endpoint(&source_literal, &String::from_utf8_lossy(certificate))?,
     );
     require(modules.names() == names, "Module order changed")?;
     Ok((modules, built.phases))

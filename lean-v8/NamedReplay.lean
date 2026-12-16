@@ -8,6 +8,7 @@
    proves, as without naming, that the original bytes have no model. -/
 import ExpandedLimitDecoder
 import NamingEntry
+import FangFastSlice
 
 namespace Fang.TptpCandidate.FullFof.Integration.Named
 open Aeneas Aeneas.Std
@@ -52,6 +53,118 @@ theorem problem_agreeBelow {D : Type} {bound : Nat} {first second : Fang.Interpr
   have same := holds_agreeBelow agree valuation (.lit literal) (below clause member literal inside)
   exact same.mp holds
 
+/- If an NNF is already a conjunction of clauses, neither distribution nor
+   naming is needed. A long left-associated conjunction can exhaust the
+   distributive algorithm's copying budget. Read such a block in one pass,
+   preserving clause and literal order. The suffixes avoid repeated append. -/
+def directClause : fang_fof_core.Nnf → Fang.Clause → Option Fang.Clause
+  | .Literal l, tail => some (FangScopedFof.decodeLiteral l :: tail)
+  | .Or a b, tail => (directClause b tail).bind (directClause a)
+  | _, _ => none
+
+def directBlock : fang_fof_core.Nnf → Fang.Problem → Option Fang.Problem
+  | .And a b, tail => (directBlock b tail).bind (directBlock a)
+  | f, tail => (directClause f []).map (· :: tail)
+
+theorem directClause_holds {D : Type} (model : Fang.Interpretation D) (v : Nat → D)
+    (f : fang_fof_core.Nnf) (tail result : Fang.Clause)
+    (read : directClause f tail = some result)
+    (holds : (FangScopedFof.decodeNnf f).Holds model v ∨ Fang.Clause.Holds model v tail) :
+    Fang.Clause.Holds model v result := by
+  induction f generalizing tail result with
+  | Literal l =>
+    simp only [directClause, Option.some.injEq] at read
+    subst result
+    simp only [FangScopedFof.decodeNnf, Fang.GroundFOF.Nnf.Holds] at holds
+    rcases holds with h | ⟨l', mem, h⟩
+    · exact ⟨_, List.mem_cons_self, h⟩
+    · exact ⟨l', List.mem_cons_of_mem _ mem, h⟩
+  | Or a b ia ib =>
+    simp only [directClause, Option.bind_eq_some_iff] at read
+    obtain ⟨mid, rb, ra⟩ := read
+    apply ia mid result ra
+    simp only [FangScopedFof.decodeNnf, Fang.GroundFOF.Nnf.Holds, or_assoc] at holds
+    exact holds.imp_right (ib tail mid rb)
+  | _ => simp [directClause] at read
+
+theorem directBlock_models {D : Type} (model : Fang.Interpretation D)
+    (f : fang_fof_core.Nnf) (tail result : Fang.Problem)
+    (read : directBlock f tail = some result)
+    (holds : ∀ v, (FangScopedFof.decodeNnf f).Holds model v)
+    (rest : tail.Models model) : result.Models model := by
+  induction f generalizing tail result with
+  | And a b ia ib =>
+    simp only [directBlock, Option.bind_eq_some_iff] at read
+    obtain ⟨mid, rb, ra⟩ := read
+    simp only [FangScopedFof.decodeNnf, Fang.GroundFOF.Nnf.Holds] at holds
+    exact ia mid result ra (fun v => (holds v).1) (ib tail mid rb (fun v => (holds v).2) rest)
+  | _ =>
+    simp only [directBlock, Option.map_eq_some_iff] at read
+    obtain ⟨clause, rc, rfl⟩ := read
+    intro c member
+    rcases List.mem_cons.mp member with rfl | mem
+    · exact fun v => directClause_holds model v _ [] c rc (.inl (holds v))
+    · exact rest c mem
+
+def directFits (limits : fang_fof_core.Limits) (block : Fang.Problem) : Bool :=
+  let literals := block.foldl (fun n c => n + c.length) 0
+  block.length ≤ limits.max_clauses.val && literals ≤ limits.max_literals.val &&
+    block.all (fun c => c.length ≤ limits.max_literals_per_clause.val) &&
+    block.length + literals ≤ limits.max_stored_nodes.val &&
+    2 * literals ≤ limits.max_operations.val
+
+abbrev NamedBlock := Fang.Problem × U32 × List Usize
+
+def retryDirect : FangOriginalReplay.Error → Bool
+  | .clausification (.Resource .StoredNodes) | .clausification (.Resource .Operations) => true
+  | _ => false
+
+def recoverBlock (formula : fang_fof_core.Nnf) (next : U32) (limits : fang_fof_core.Limits)
+    (reason : FangOriginalReplay.Error) : Except FangOriginalReplay.Error NamedBlock :=
+  if retryDirect reason then
+    match directBlock formula [] with
+    | some block =>
+      if directFits limits block && problemBelow next.val block then .ok (block, next, [])
+      else .error reason
+    | none => .error reason
+  else .error reason
+
+theorem replayBlock_spec {signature : fang_fof_core.Signature} {scope : fang_fof_core.VariableScope}
+    {formula : fang_fof_core.Nnf} {threshold : Usize} {next : U32} {limits : fang_fof_core.Limits}
+    {block : NamedBlock} (valid : FangScopedFof.NnfScoped signature scope formula)
+    (below : PredsBelow next.val (FangScopedFof.decodeNnf formula))
+    (success : (match FangOriginalReplay.observe (fang_fof_core.naming.name_then_clausify
+        formula threshold next limits FangOriginalReplay.initialStatistics) .clausification with
+      | .ok named => Except.ok (FangScopedFof.decodeClauses named.clauses.val, named.next,
+          named.definitions.val.map (fun (d : fang_fof_core.naming.Definition) => alloc.vec.Vec.len d.arguments))
+      | .error reason => recoverBlock formula next limits reason) = .ok block) :
+    next.val ≤ block.2.1.val ∧
+      (∀ clause ∈ block.1, ∀ literal ∈ clause, literal.atom.pred < block.2.1.val) ∧
+      ∀ {D : Type} [Nonempty D] (model : Fang.Interpretation D),
+        (∀ valuation, (FangScopedFof.decodeNnf formula).Holds model valuation) →
+        ∃ extended : Fang.Interpretation D, AgreeBelow next.val model extended ∧
+          block.1.Models extended := by
+  split at success
+  next named run =>
+    cases Except.ok.inj success
+    exact name_then_clausify_spec _ threshold next _ _ named valid below
+      (FangOriginalReplay.observe_success run)
+  next =>
+    unfold recoverBlock at success
+    split at success
+    · split at success
+      next clauses read =>
+        split at success
+        next checks =>
+          cases Except.ok.inj success
+          refine ⟨le_refl _, problemBelow_sound (Bool.and_eq_true_iff.mp checks).2, ?_⟩
+          intro D _ model holds
+          exact ⟨model, agreeBelow_refl _ _, directBlock_models model _ [] clauses read holds
+            (by simp [Fang.Problem.Models])⟩
+        next => cases success
+      next => cases success
+    · cases success
+
 /-- Remove binders, check the predicate range, then rename and clausify each block,
     threading the next fresh predicate. Returns the blocks, the next free index and
     the arities of the named predicates in order. -/
@@ -63,12 +176,15 @@ def replayNamedBlocks (limits : FangOriginalReplay.Limits) (threshold : Usize) (
     let removed ← FangOriginalReplay.observe (fang_binder_removal_core.remove_universals
       (skolemNnf formula) limits.removal) .removal
     if nnfBelow base (removedNnf removed.formula) then
-      let named ← FangOriginalReplay.observe (fang_fof_core.naming.name_then_clausify
-        (removedNnf removed.formula) threshold next limits.clausification FangOriginalReplay.initialStatistics)
-        .clausification
-      let after ← replayNamedBlocks limits threshold base named.next rest
-      pure (FangScopedFof.decodeClauses named.clauses.val :: after.1, after.2.1,
-        named.definitions.val.map (fun definition => alloc.vec.Vec.len definition.arguments) ++ after.2.2)
+      let action := match FangOriginalReplay.observe (fang_fof_core.naming.name_then_clausify
+          (removedNnf removed.formula) threshold next limits.clausification
+          FangOriginalReplay.initialStatistics) .clausification with
+        | .ok named => Except.ok (FangScopedFof.decodeClauses named.clauses.val, named.next,
+            named.definitions.val.map (fun (d : fang_fof_core.naming.Definition) => alloc.vec.Vec.len d.arguments))
+        | .error reason => recoverBlock (removedNnf removed.formula) next limits.clausification reason
+      let named ← action
+      let after ← replayNamedBlocks limits threshold base named.2.1 rest
+      pure (named.1 :: after.1, after.2.1, named.2.2 ++ after.2.2)
     else .error (.input "block predicate at or above the first named predicate")
 
 /-- Obligation 4 for the blocks: a model in which every Skolemized formula holds
@@ -113,11 +229,12 @@ theorem replayNamedBlocks_models (limits : FangOriginalReplay.Limits) (threshold
         intro valuation
         rw [removedNnf_decode] at block ⊢
         exact (holds_agreeBelow agree valuation _ block).mp (removedHolds valuation)
-      obtain ⟨grows, below, meaning⟩ := name_then_clausify_spec _ threshold next _ _ named valid
-        (predsBelow_mono low _ (nnfBelow_sound base _ check)) (FangOriginalReplay.observe_success namedRun)
+      obtain ⟨grows, below, meaning⟩ := replayBlock_spec
+        (threshold := threshold) (limits := limits.clausification) valid
+        (predsBelow_mono low _ (nnfBelow_sound base _ check)) namedRun
       obtain ⟨extended, agreeNext, models⟩ := meaning current blockHolds
       obtain ⟨final, agreeFinal, restModels, restBelow, restGrows⟩ :=
-        ih named.next after afterRun (by omega) (fun other member => facts other (List.mem_cons_of_mem _ member))
+        ih named.2.1 after afterRun (by omega) (fun other member => facts other (List.mem_cons_of_mem _ member))
           extended (agreeBelow_trans agree (agreeBelow_mono low agreeNext))
       refine ⟨final, agreeBelow_trans agreeNext (agreeBelow_mono grows agreeFinal), ?_, ?_, by dsimp only; omega⟩
       · rw [List.flatten_cons, FangQuantifiedPipeline.models_append]

@@ -1,0 +1,1 @@
+fof(a,axiom,a=b).fof(b,axiom,p(a)).fof(c,axiom,~p(b)).fof(d,axiom,![X,Y]:(X=Y=>(q(X)<=>q(Y)))).

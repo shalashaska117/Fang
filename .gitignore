@@ -28,6 +28,9 @@ __pycache__/
 !/docs/USAGE.md
 !/docs/DESIGN.md
 !/docs/ROADMAP.md
+!/docs/todo.md
+!/docs/RESULTS.md
+!/docs/V4-SEARCH-PROFILE.md
 !/docs/CAPABILITIES.md
 /crates/**/*.md
 /lean/README.md

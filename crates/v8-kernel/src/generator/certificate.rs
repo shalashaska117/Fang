@@ -7,6 +7,9 @@ use super::{Outcome, Refusal, join, rejected};
 
 const MAX_CERTIFICATE_NODES: usize = 100;
 
+#[cfg(test)]
+mod equality_factoring_tests;
+
 /// `quote(data)`: a Lean string literal of ASCII bytes.
 pub(crate) fn quote(text: &str) -> String {
     let mut result = String::from("\"");
@@ -391,6 +394,18 @@ pub(crate) fn certificate_constructor(data: &[u8]) -> Outcome<(String, Vec<Strin
                 clause(&item(8))?
             ));
             steps.push(step);
+        } else if node_is(node, "eq-factor", 11)? {
+            let mut step = format!("(.equalityFactoring {} ", natural(&item(2))?);
+            step.push_str(&format!("{} {} ", clause(&item(3))?, clause(&item(4))?));
+            for index in 5..=8 {
+                step.push_str(&format!("{} ", term(&item(index))?));
+            }
+            step.push_str(&format!(
+                "{} {})",
+                substitution(&item(9))?,
+                clause(&item(10))?
+            ));
+            steps.push(step);
         } else if node_is(node, "factor", 7)? {
             let mut step = format!("(.factor {} {} ", natural(&item(2))?, natural(&item(3))?);
             step.push_str(&format!(
@@ -485,9 +500,10 @@ pub(crate) fn certificate_constructor(data: &[u8]) -> Outcome<(String, Vec<Strin
 
 /// `\((?:input|eq-resolve|factor|resolve|paramodulate|final)\b`: the start of each node.
 fn node_starts(text: &[u8]) -> Vec<usize> {
-    let keywords: [&[u8]; 6] = [
+    let keywords: [&[u8]; 7] = [
         b"input",
         b"eq-resolve",
+        b"eq-factor",
         b"factor",
         b"resolve",
         b"paramodulate",
@@ -517,6 +533,23 @@ pub(crate) fn node_equations(
     certificate: &[u8],
     steps: &[String],
     last: &str,
+) -> Outcome<Vec<String>> {
+    node_equations_using(certificate, steps, last, "nodes")
+}
+
+pub(crate) fn node_equations_v4(
+    certificate: &[u8],
+    steps: &[String],
+    last: &str,
+) -> Outcome<Vec<String>> {
+    node_equations_using(certificate, steps, last, "v4Nodes")
+}
+
+fn node_equations_using(
+    certificate: &[u8],
+    steps: &[String],
+    last: &str,
+    parser: &str,
 ) -> Outcome<Vec<String>> {
     let tokens = frontend_tokens(certificate);
     let starts = node_starts(certificate);
@@ -552,7 +585,7 @@ pub(crate) fn node_equations(
             .collect();
         let output = format!("([{}], {last})", steps[index..].join(", "));
         modules.push(format!(
-            "@[cbv_eval] theorem certificate_nodes_{index} : Fang.EqualityOrderedCertificateInput.nodes {} {index} {} = .ok ({output}, {}) := by cbv\n\n",
+            "@[cbv_eval] theorem certificate_nodes_{index} : Fang.EqualityOrderedCertificateInput.{parser} {} {index} {} = .ok ({output}, {}) := by cbv\n\n",
             tokens.len() + 1 - index,
             state(&input),
             state(&remaining)

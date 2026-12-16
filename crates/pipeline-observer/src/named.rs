@@ -113,6 +113,10 @@ pub fn prepare_parsed_named(
     let caps = clause_limits(limits);
     for (declaration, (name, body)) in sources.into_iter().enumerate() {
         tick(&mut statistics, limits)?;
+        let cnf_width = match &body {
+            SourceBody::Cnf(_) => limits.normalized_cnf_width,
+            SourceBody::Fof => None,
+        };
         let output = match body {
             SourceBody::Cnf(clause) => vec![clause],
             SourceBody::Fof => {
@@ -188,17 +192,9 @@ pub fn prepare_parsed_named(
             if clauses.len() >= caps.max_clauses {
                 return Err(Error::Resource("total output clause cap"));
             }
-            if clause.len() > caps.max_literals_per_clause {
-                return Err(Error::Resource("output clause width cap"));
-            }
-            statistics.raw_output_literals = add(
-                statistics.raw_output_literals,
-                clause.len(),
-                caps.max_literals,
-                "total output literal cap",
-            )?;
+            let distinct = output_clause(&clause, &caps, cnf_width, &mut statistics)?;
             clause_names.push(format!("{name}_{declaration}_{local_clause}"));
-            clauses.push(deduplicate(&clause));
+            clauses.push(distinct);
             origins.push(Origin {
                 declaration,
                 local_clause,

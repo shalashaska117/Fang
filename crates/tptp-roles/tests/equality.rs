@@ -205,7 +205,7 @@ fn malformed_scope_arity_and_trailing_inputs_return_no_problem() {
 #[test]
 fn unsupported_forms_remain_explicit() {
     for source in [
-        "fof(c,assumption,a = a).",
+        "fof(c,plain,a = a).",
         "fof(c,axiom,![X:$i]:X = X).",
         "fof(c,axiom,1 = a).",
         "fof(c,axiom,a = a,file(x,y)).",

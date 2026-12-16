@@ -1,0 +1,13 @@
+[package]
+name = "fang-epr-provision"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+[dependencies]
+fang-hash = { path = "../fang-hash" }
+fang-json = { path = "../fang-json" }
+fang-epr-runtime = { path = "../fang-epr-runtime" }
+[lints.rust]
+unsafe_code = "forbid"
+

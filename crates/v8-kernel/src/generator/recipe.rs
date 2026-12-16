@@ -12,7 +12,7 @@ use super::certificate::checked_module;
 use super::emit::{encoding_bounds, term, term_value, vec};
 use super::validate::{SCHEMA, fields, validate};
 use super::witness::{
-    Body, Literal, Term, Witness, literal_value, natural_value, term_value as term_json,
+    Body, Formula, Literal, Term, Witness, literal_value, natural_value, term_value as term_json,
 };
 use super::{
     Modules, Outcome, Refusal, clausifier, emit, join, json_string, list_text, py, rectify,
@@ -52,6 +52,31 @@ pub(crate) enum Recipe {
 pub(crate) struct Built {
     pub(crate) modules: Modules,
     pub(crate) phases: Vec<Vec<String>>,
+    /// Quantified recipe only: every axiom is built from `$true` and `$false` with connectives, with no atom,
+    /// literal or binder. Encoding such an axiom calls no checked identifier and builds no bounded vector, so the
+    /// Encoded module's `simp` proves `axioms_eq` alone and a finishing tactic after it never runs.
+    pub(crate) constant_axioms: bool,
+}
+
+/// Whether the formula has no atom, literal or binder (`Built::constant_axioms`).
+pub(crate) fn constant_formula(formula: &Formula) -> bool {
+    let mut pending = vec![formula];
+    while let Some(formula) = pending.pop() {
+        match formula {
+            Formula::Truth | Formula::Falsity => {}
+            Formula::Not(body) => pending.push(body),
+            Formula::Conj(left, right)
+            | Formula::Disj(left, right)
+            | Formula::Implies(left, right) => {
+                pending.push(left);
+                pending.push(right);
+            }
+            Formula::All(..) | Formula::Ex(..) | Formula::Atom(..) | Formula::Literal(..) => {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// The checks both recipes make before and after validation, and the values they keep.
@@ -907,8 +932,15 @@ pub(crate) fn build(
         "Generated size/module cap",
     )?;
     phases.retain(|phase| !phase.is_empty());
+    let constant_axioms = recipe == Recipe::Quantified
+        && checked
+            .common
+            .declarations
+            .iter()
+            .all(|declaration| constant_formula(&declaration.formula));
     Ok(Built {
         modules: result,
         phases,
+        constant_axioms,
     })
 }

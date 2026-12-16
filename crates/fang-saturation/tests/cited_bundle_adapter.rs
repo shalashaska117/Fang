@@ -83,6 +83,7 @@ pub fn produce(
             }
             Ok(prepared)
         },
+        |_| usize::MAX,
     )
     .map_err(Error::Refutation)?;
     let mut output = premise_line(&candidate.premises);

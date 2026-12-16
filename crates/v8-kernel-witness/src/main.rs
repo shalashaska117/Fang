@@ -208,9 +208,10 @@ fn main() {
     assert_eq!(paths.len(), 2, "usage: witness INPUT CERTIFICATE");
     let source = read_once(&paths[0], SOURCE_BYTES);
     let certificate = read_once(&paths[1], CERTIFICATE_BYTES);
+    // Comments may hold UTF-8; the frontend below validates it and refuses non-ASCII elsewhere.
     assert!(
-        source.is_ascii() && certificate.is_ascii(),
-        "ASCII bytes required"
+        std::str::from_utf8(&source).is_ok() && certificate.is_ascii(),
+        "UTF-8 source and ASCII certificate required"
     );
     let parser_limits = fang_tptp_full_frontend_candidate::Limits::default();
     let parsed = fang_tptp_full_frontend_candidate::parse(&source, &parser_limits)

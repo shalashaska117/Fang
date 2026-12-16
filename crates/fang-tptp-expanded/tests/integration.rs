@@ -267,6 +267,49 @@ fn complete_source_and_output_caps_are_not_bypassed_by_omission() {
 }
 
 #[test]
+fn expanded_cnf_width_is_distinct_from_fof_distribution() {
+    use fang_tptp_expanded_integration::{final_limits, prepare_named};
+
+    let limits = final_limits::final_limits();
+    assert_eq!(limits.preprocessing.core.max_literals_per_clause, 256);
+    assert_eq!(limits.search.input.max_literals, 512);
+    assert_eq!(limits.search.reconstruction.max_literals, 512);
+    for named in [false, true] {
+        let run = |source: &str| {
+            if named {
+                prepare_named(source.as_bytes(), &limits, final_limits::NAMING_THRESHOLD)
+            } else {
+                prepare(source.as_bytes(), &limits)
+            }
+        };
+        for width in [256, 257, 512, 513] {
+            let body = (0..width)
+                .map(|i| format!("p{i}"))
+                .collect::<Vec<_>>()
+                .join("|");
+            let cnf = run(&format!("cnf(a,axiom,({body})).fof(b,axiom,r)."));
+            if width <= 512 {
+                let prepared = cnf.unwrap();
+                assert_eq!(prepared.clauses[0].len(), width);
+                assert_eq!(prepared.sources[1].clauses, 1..2);
+            } else {
+                assert!(matches!(cnf, Err(Error::Encoding(_))));
+            }
+            if width == 257 {
+                assert!(matches!(
+                    run(&format!("fof(a,axiom,({body})).")),
+                    Err(Error::Preprocessing(_))
+                ));
+            }
+        }
+        let repeated = vec!["p"; 513].join("|");
+        let normalized = run(&format!("cnf(a,axiom,({repeated})).")).unwrap();
+        assert_eq!(normalized.clauses[0].len(), 1);
+        assert_eq!(normalized.statistics.raw_output_literals, 513);
+    }
+}
+
+#[test]
 fn unsupported_roles_and_late_invalid_inputs_remain_typed() {
     for source in ["fof(a,conjecture,p).", "include('a.p').", "thf(a,axiom,p)."] {
         assert!(

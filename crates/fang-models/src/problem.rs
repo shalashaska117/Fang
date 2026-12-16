@@ -198,10 +198,24 @@ fn close(formula: Formula) -> Formula {
     })
 }
 
-/// Read a sealed bundle (ROOT, PATH, BYTES), top-level file first, as the checkers read it.
+/// Read a sealed bundle (ROOT, PATH, BYTES), top-level file first, as the checkers read it, with formulas up to the
+/// coverage candidate's default height.
 pub fn load(files: Vec<(Root, String, Vec<u8>)>) -> Result<Problem, InputError> {
+    load_to_depth(
+        files,
+        fang_tptp_coverage_candidate::Limits::default().max_formula_depth,
+    )
+}
+
+/// `load` with formulas up to height `depth`. The finder reads the single, inputs and goal tasks at
+/// `FORMULA_DEPTH_CEILING`, the height the model checker reads them at, and the bundle task at the default height,
+/// since the checker's bundle frame has no height parameter.
+pub fn load_to_depth(
+    files: Vec<(Root, String, Vec<u8>)>,
+    depth: usize,
+) -> Result<Problem, InputError> {
     let bundle = fang_tptp_signed_bundle::sealed(files);
-    let (expanded, roles) = fang_tptp_signed_bundle::expand(&bundle)
+    let (expanded, roles) = fang_tptp_signed_bundle::expand_to_depth(&bundle, depth)
         .map_err(|error| InputError::Frontend(format!("{error:?}")))?;
     let mut statements = Vec::new();
     for (declaration, source) in expanded.parsed.declarations.iter().zip(&expanded.sources) {

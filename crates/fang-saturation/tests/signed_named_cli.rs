@@ -105,3 +105,33 @@ fn render_prints_the_named_task() {
             .starts_with("functions ")
     );
 }
+
+/// The certificate bound counts every byte written and admits a certificate of exactly its size; one byte less is a
+/// resource stop, not an internal error.
+#[test]
+fn a_certificate_over_its_byte_bound_is_a_resource_stop() {
+    let input = "fof(a,axiom,p).fof(b,axiom,p=>q).fof(g,conjecture,q).";
+    let search = ["--search", "v3", "--time-limit", "20"];
+    let full = run(&[&search[..], &["--goal", "0"]].concat(), input);
+    assert_eq!(full.status.code(), Some(0));
+    let size = full.stdout.len().to_string();
+    let less = (full.stdout.len() - 1).to_string();
+    let exact_bound = format!("max_certificate_bytes={size}");
+    let exact = run(
+        &[&search[..], &["--set", &exact_bound, "--goal", "0"]].concat(),
+        input,
+    );
+    assert_eq!(exact.status.code(), Some(0));
+    assert_eq!(exact.stdout, full.stdout);
+    let short_bound = format!("max_certificate_bytes={less}");
+    let short = run(
+        &[&search[..], &["--set", &short_bound, "--goal", "0"]].concat(),
+        input,
+    );
+    assert_eq!(short.status.code(), Some(1));
+    assert!(short.stdout.is_empty());
+    assert_eq!(
+        short.stderr,
+        b"error: resource Serialization(Resource(\"expanded certificate byte limit\"))\n"
+    );
+}

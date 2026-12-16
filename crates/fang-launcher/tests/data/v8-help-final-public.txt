@@ -1,6 +1,8 @@
 usage: fang [-h] [--profile {v8,cnf,ground-fof}] [--capability CAPABILITY]
             [--artifacts ARTIFACTS] [--tptp-root TPTP_ROOT]
-            [--check {compiled,kernel,none}] [--output {status,tstp}]
+            [--check {compiled,kernel,none}] [--casc] [--output {status,tstp}]
+            [--infinite-model-seconds INFINITE_MODEL_SECONDS]
+            [--search-workers SEARCH_WORKERS] [--search-cpu-ms SEARCH_CPU_MS]
             [--max-solution-bytes MAX_SOLUTION_BYTES] [--self-check]
             [--wall-seconds WALL_SECONDS] [--memory-mib MEMORY_MIB]
             [--max-input-bytes MAX_INPUT_BYTES]
@@ -40,9 +42,24 @@ options:
                         artifact-bytes 1073741824; none reports the producer's
                         result unchecked, is never the default and says so on
                         every run)
+  --casc                run the engine without Lean checking (alias for
+                        --check none); results are labelled unchecked
   --output {status,tstp}
                         SZS status only, or status plus a refutation or finite
                         model document when supported (default: status)
+  --infinite-model-seconds INFINITE_MODEL_SECONDS
+                        seconds for the infinite-model step, including
+                        checking and all goals, in place of its default slice;
+                        not available with --check kernel (default: 2/60 of
+                        the wall budget, at least 1 s)
+  --search-workers SEARCH_WORKERS
+                        concurrent refutation workers, from 1 to 8 (default:
+                        1, sequential); requires --search-cpu-ms above 1
+                        worker
+  --search-cpu-ms SEARCH_CPU_MS
+                        aggregate sampled worker CPU milliseconds per producer
+                        invocation, including both cited passes; 1 to
+                        86400000, requires parallel workers
   --max-solution-bytes MAX_SOLUTION_BYTES
                         maximum TSTP document bytes, from 0 to 16777216
                         (default: 16777216)
@@ -76,14 +93,14 @@ v8 input the default check is compiled: only the compiled Lean checker can
 accept a result, and the Lean compiler and runtime are trusted. --check kernel
 is opt-in and needs at least --wall-seconds 600 --memory-mib 4096 --max-
 artifact-bytes 1073741824; when the installation has kernel mode, single-file
-axiom input is replayed in the Lean kernel. --check none reports the
-producer's result without any checker; it is never the default. Every run
-names its checking mode in a comment line before the status. --output tstp
-requests a CNFRefutation or FiniteModel document after acceptance. Export
-support depends on the input route and the installed exporters; a positive
-status alone does not certify that a document was printed. Inputs with
-annotations, include directives or distinct objects use the bundle checker;
-includes resolve relative to the including file, then the TPTP root. Inputs
-with conjectures or other non-axiom roles use the signed checker: Theorem
-needs an accepted certificate for every selected conjecture. The limits cover
-the whole command.
+axiom input is replayed in the Lean kernel. --casc (alias: --check none)
+reports the producer's result without any checker; it is never the default.
+Every run names its checking mode in a comment line before the status.
+--output tstp requests a CNFRefutation or FiniteModel document after
+acceptance. Export support depends on the input route and the installed
+exporters; a positive status alone does not certify that a document was
+printed. Inputs with annotations, include directives or distinct objects use
+the bundle checker; includes resolve relative to the including file, then the
+TPTP root. Inputs with conjectures or other non-axiom roles use the signed
+checker: Theorem needs an accepted certificate for every selected conjecture.
+The limits cover the whole command.

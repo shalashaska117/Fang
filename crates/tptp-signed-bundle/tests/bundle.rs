@@ -3,7 +3,8 @@ use fang_tptp_coverage_candidate::{Bundle, Root};
 use fang_tptp_full_frontend_candidate::Role;
 use fang_tptp_signed_bundle::{
     Error, flatten, flatten_kept, neutral_roles, premise_line, prepare_bundle_task,
-    prepare_cited_task, produce_bundle_task, produce_cited_task, sealed,
+    prepare_bundle_task_named, prepare_cited_task, prepare_cited_task_named, produce_bundle_task,
+    produce_cited_task, sealed,
 };
 use fang_tptp_signed_roles::{Limits, Outcome, Selection};
 
@@ -227,6 +228,56 @@ fn bundle_origins_index_the_flat_text() {
             (3, Role::Axiom, true, 1),
         ]
     );
+}
+
+/// Each origin records the bundle file of its record, 0 being the top-level file; the generated disequality has
+/// none. Every preparation records it, and the clauses stay those of the flat text's own preparation.
+#[test]
+fn bundle_origins_record_their_file() {
+    let files = [
+        (
+            "input",
+            "include('ax.ax').fof(g,conjecture,\"x\" != \"y\").",
+        ),
+        (
+            "ax.ax",
+            "fof(a,axiom,p(\"x\") & p(\"y\")).cnf(n,axiom,$true|q).",
+        ),
+    ];
+    let limits = Limits::default();
+    let (flat, prepared) =
+        prepare_bundle_task(&bundle(&files), Selection::Goal(0), &limits).unwrap();
+    let found: Vec<Option<usize>> = prepared.origins.iter().map(|origin| origin.file).collect();
+    assert_eq!(found, vec![Some(1), Some(1), Some(0), None]);
+    let (_, named) =
+        prepare_bundle_task_named(&bundle(&files), Selection::Goal(0), &limits, 8).unwrap();
+    let named_files: Vec<Option<usize>> = named.origins.iter().map(|origin| origin.file).collect();
+    assert_eq!(named_files, found);
+    let (_, produced) = produce_bundle_task(&bundle(&files), Selection::Goal(0), &limits).unwrap();
+    assert_eq!(produced.prepared.origins, prepared.origins);
+    // The flat text prepared on its own has no bundle files.
+    let direct =
+        fang_tptp_signed_roles::prepare_task(flat.text.as_bytes(), Selection::Goal(0), &limits)
+            .unwrap();
+    assert_eq!(direct.clauses, prepared.clauses);
+    assert!(direct.origins.iter().all(|origin| origin.file.is_none()));
+    for (kept_task, cited) in [
+        prepare_cited_task(&bundle(&files), Selection::Goal(0), &[(1, 0)], &limits)
+            .map(|(_, kept, prepared)| (kept, prepared))
+            .unwrap(),
+        prepare_cited_task_named(&bundle(&files), Selection::Goal(0), &[(1, 0)], &limits, 8)
+            .map(|(_, kept, prepared)| (kept, prepared))
+            .unwrap(),
+    ] {
+        for origin in &cited.origins {
+            assert_eq!(
+                origin.file,
+                kept_task.items.get(origin.source_index).map(|item| item.0)
+            );
+        }
+        let files: Vec<Option<usize>> = cited.origins.iter().map(|origin| origin.file).collect();
+        assert_eq!(files, vec![Some(1), Some(0), None]);
+    }
 }
 
 #[test]

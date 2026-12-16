@@ -1,0 +1,7 @@
+strategy	checked_tasks
+frozen	24
+sel-all	25
+sel-nolearned	26
+sel-avatar	26
+sel-base	23
+union	26

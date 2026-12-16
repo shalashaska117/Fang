@@ -52,6 +52,11 @@ def stepInfo (names : Body.Names) : Ordered.Step → Except String (String × Li
     | .error reason => .error reason
     | .ok bindings => .ok ("fang_equality_resolution",
         ["status(thm)", call "literal" [natText before.length], bindings])
+  | .equalityFactoring _ before _ left right otherLeft otherRight substitution _ => do
+    let terms ← TstpExport.witnessTerms names.functions [left, right, otherLeft, otherRight]
+    let bindings ← TstpExport.witness names.view substitution
+    pure ("fang_equality_factoring", ["status(thm)", call "literal" [natText before.length],
+      call "fang_equality_terms" [bracket terms], bindings])
   | .resolution _ leftPosition _ rightPosition substitution _ =>
     match TstpExport.witness names.view substitution with
     | .error reason => .error reason
@@ -73,6 +78,13 @@ inductive StepInfo (names : Body.Names) : Ordered.Step → String → List Datum
       StepInfo names (.equalityResolution parent before after left right substitution claimed)
         "fang_equality_resolution"
         [statusThm, .function "literal" [.natural before.length], substitutionDatum bindings]
+  | equalityFactoring {parent before after left right otherLeft otherRight substitution claimed bindings terms}
+      (termMeaning : WitnessesMeaning names.functions [left, right, otherLeft, otherRight] terms)
+      (meaning : BindingsMeaning names.functions substitution bindings) :
+      StepInfo names (.equalityFactoring parent before after left right otherLeft otherRight substitution claimed)
+        "fang_equality_factoring"
+        [statusThm, .function "literal" [.natural before.length],
+          .function "fang_equality_terms" [.list terms], substitutionDatum bindings]
   | resolution {left leftPosition right rightPosition substitution claimed bindings}
       (meaning : BindingsMeaning names.functions substitution bindings) :
       StepInfo names (.resolution left leftPosition right rightPosition substitution claimed)
@@ -124,6 +136,13 @@ theorem position_text (witness : Ordered.Witness) :
       (.cons (root_text witness.root) (.cons (.list (naturals_text witness.path))
         (.cons (direction_text witness.reverse) .nil)))))
 
+theorem equalityTerms_call {texts terms} (grammar : DataTexts texts terms) :
+    DataText (call "fang_equality_terms" [bracket texts])
+      (.function "fang_equality_terms" [.list terms]) := by
+  unfold call bracket
+  exact .function (checked_lower "fang_equality_terms" (by decide)) (by simp)
+    (.cons (.list grammar) .nil)
+
 theorem stepInfo_correspondence {names step rule texts}
     (accepted : stepInfo names step = .ok (rule, texts)) :
     Frontend.lowerName rule = true ∧ ∃ infos, StepInfo names step rule infos ∧ DataTexts texts infos := by
@@ -147,6 +166,21 @@ theorem stepInfo_correspondence {names step rule texts}
       obtain ⟨data, meaning, grammar⟩ := witness_correspondence substitution witnessRun
       exact ⟨by decide, _, .equalityResolution meaning,
         .cons status_text (.cons (literal_call before.length) (.cons grammar .nil))⟩
+  | equalityFactoring parent before after left right otherLeft otherRight substitution claimed =>
+    cases termsRun : TstpExport.witnessTerms names.functions [left, right, otherLeft, otherRight] with
+    | error reason => simp [stepInfo, termsRun, bind, Except.bind] at accepted
+    | ok termTexts =>
+      cases witnessRun : TstpExport.witness names.view substitution with
+      | error reason => simp [stepInfo, termsRun, witnessRun, bind, Except.bind] at accepted
+      | ok bindings =>
+        simp only [stepInfo, termsRun, witnessRun, bind, Except.bind, pure, Except.pure,
+          Except.ok.injEq, Prod.mk.injEq] at accepted
+        obtain ⟨rfl, rfl⟩ := accepted
+        obtain ⟨termData, termMeaning, termGrammar⟩ := witness_terms_correspondence _ termsRun
+        obtain ⟨data, meaning, grammar⟩ := witness_correspondence substitution witnessRun
+        exact ⟨by decide, _, .equalityFactoring termMeaning meaning,
+          .cons status_text (.cons (literal_call before.length)
+            (.cons (equalityTerms_call termGrammar) (.cons grammar .nil)))⟩
   | resolution left leftPosition right rightPosition substitution claimed =>
     cases witnessRun : TstpExport.witness names.view substitution with
     | error reason => simp [stepInfo, witnessRun] at accepted
@@ -312,6 +346,8 @@ theorem renderRow_correspondence {names group labels rowName row text}
   | input index => exact leafRow_correspondence success
   | factor parent first second substitution claimed => exact inferenceRow_correspondence success
   | equalityResolution parent before after left right substitution claimed =>
+    exact inferenceRow_correspondence success
+  | equalityFactoring parent before after left right otherLeft otherRight substitution claimed =>
     exact inferenceRow_correspondence success
   | resolution left leftPosition right rightPosition substitution claimed =>
     exact inferenceRow_correspondence success

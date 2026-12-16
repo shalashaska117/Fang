@@ -9,21 +9,32 @@ use fang::syntax::Term;
 use fang_equality_inference_core::{self as inference, Clause, Literal, Substitution, checked};
 use fang_equality_paramodulation_core as para;
 use std::fmt::Write;
+#[path = "avatar_proof.rs"]
+mod avatar_proof;
+#[path = "goal_expand.rs"]
+mod goal_expand;
+pub use avatar_proof::{SPLIT_HEADER, SplitCertificate};
 
 /// The certificate cap of the final limits record (`certificateLimit`, 5,081,233 bytes, from certificate measurement
 /// v3), which the first install round ships. The header counts toward it, since the text written here starts with it,
-/// so a written certificate never exceeds the cap. Change it only here.
-pub const MAX_CERTIFICATE_BYTES: usize = 5_081_233;
+/// so a written certificate never exceeds the cap. It is the record's value as `final_limits` mirrors it, so the
+/// search, the written certificate and the checker share one bound.
+pub const MAX_CERTIFICATE_BYTES: usize = crate::final_limits::CERTIFICATE_BYTES;
 
 pub const HEADER: &str =
     "(fang-proof 8\n  (preprocessing expanded-fof-equality-skolem-distributive-v1)\n";
 
 #[derive(Debug)]
 pub enum ProofError {
-    /// The refutation uses equality factoring, which the version-8 format cannot state.
+    Cancelled,
+    TransformLimit,
+    TransformUnsupported,
+    /// No longer produced: certificates state equality factoring as eq-factor nodes.
     NeedsEqualityFactoring,
     /// The certificate would exceed its byte cap.
-    Bytes { needed: usize },
+    Bytes {
+        needed: usize,
+    },
     /// A recomputed step differs from the search, or the reconstruction disagrees: a producer bug.
     Internal(&'static str),
 }
@@ -35,6 +46,8 @@ pub struct Certificate {
     /// Steps whose replay hit a reconstruction resource bound (term depth 64 and the like) and were written
     /// without that replay.
     pub unchecked: u64,
+    /// Auxiliary definition inputs erased during goal-proof expansion.
+    pub goal_definition_inputs: usize,
     /// Indices of the prepared input clauses the refutation uses, ascending.
     pub inputs: Vec<usize>,
 }
@@ -42,7 +55,7 @@ pub struct Certificate {
 fn reconstruction_limits() -> inference::Limits {
     inference::Limits {
         max_depth: 64,
-        max_literals: 256,
+        max_literals: fang_tptp_signed_roles::BRIDGE_LITERALS,
         max_bindings: 1 << 16,
         max_output_nodes: 1 << 26,
         max_operations: 1 << 28,
@@ -165,8 +178,7 @@ impl Search<'_> {
         };
         let rename =
             |variable: u32| original.map_or(variable, |numbers| numbers[variable as usize]);
-        record
-            .lits
+        self.store[record.lits]
             .iter()
             .map(|literal| Literal {
                 positive: literal.positive,
@@ -200,11 +212,19 @@ impl Search<'_> {
         sigma: &Substitution,
         claimed: &Clause,
     ) -> Replay {
-        let (functions, predicates, limits) = (
-            &self.function_arities,
-            &self.predicate_arities,
-            reconstruction_limits(),
-        );
+        self.replay_over(rule, parents, sigma, claimed, &self.predicate_arities)
+    }
+
+    /// `replay` over the predicate arity table `predicates`, which may extend the problem's.
+    fn replay_over(
+        &self,
+        rule: &Rule,
+        parents: &[Clause],
+        sigma: &Substitution,
+        claimed: &Clause,
+        predicates: &[usize],
+    ) -> Replay {
+        let (functions, limits) = (&self.function_arities, reconstruction_limits());
         match rule {
             Rule::Factor { first, second, .. } => {
                 match checked::instantiate(&parents[0], sigma, functions, predicates, &limits) {
@@ -309,15 +329,35 @@ impl Search<'_> {
                     Err(error) => para_error(error),
                 }
             }
-            Rule::Input { .. } | Rule::EqFactor { .. } => Replay::Different,
+            Rule::EqFactor { first, second, .. } => {
+                match inference::equality_factoring(
+                    &parents[0],
+                    *first as usize,
+                    *second as usize,
+                    sigma,
+                    functions,
+                    predicates,
+                    &limits,
+                ) {
+                    Ok(result) => compare(result.clause, claimed),
+                    Err(error) => core_error(error),
+                }
+            }
+            Rule::Input { .. } | Rule::Component { .. } => Replay::Different,
         }
     }
 
     /// Write the certificate for the refutation ending in `empty`.
     pub fn certificate(&mut self, empty: Id, max_bytes: usize) -> Result<Certificate, ProofError> {
+        if crate::portfolio::cancelled() {
+            return Err(ProofError::Cancelled);
+        }
         let mut keep = vec![false; self.clauses.len()];
         let mut pending = vec![empty];
         while let Some(id) = pending.pop() {
+            if crate::portfolio::cancelled() {
+                return Err(ProofError::Cancelled);
+            }
             if keep[id as usize] {
                 continue;
             }
@@ -334,12 +374,17 @@ impl Search<'_> {
             .collect();
         if order
             .iter()
-            .any(|&id| matches!(self.clauses[id as usize].rule, Rule::EqFactor { .. }))
+            .any(|&id| matches!(self.clauses[id as usize].rule, Rule::Component { .. }))
         {
-            return Err(ProofError::NeedsEqualityFactoring);
+            return Err(ProofError::Internal(
+                "split component in a plain certificate",
+            ));
         }
         let mut number = vec![u32::MAX; self.clauses.len()];
         for (node, &id) in order.iter().enumerate() {
+            if crate::portfolio::cancelled() {
+                return Err(ProofError::Cancelled);
+            }
             number[id as usize] = node as u32;
         }
         let mut text = String::from(HEADER);
@@ -347,7 +392,10 @@ impl Search<'_> {
         let mut unchecked = 0;
         let mut inputs = Vec::new();
         for (node, &id) in order.iter().enumerate() {
-            let rule = self.clauses[id as usize].rule.clone();
+            if crate::portfolio::cancelled() {
+                return Err(ProofError::Cancelled);
+            }
+            let rule = self.materialized_rule(id);
             match by_rule.iter_mut().find(|entry| entry.0 == rule.name()) {
                 Some(entry) => entry.1 += 1,
                 None => by_rule.push((rule.name().to_owned(), 1)),
@@ -362,7 +410,7 @@ impl Search<'_> {
             }
             let (lits, sigma) = self.conclude(&rule, true);
             self.binds.clear();
-            if lits != self.clauses[id as usize].lits {
+            if lits.as_slice() != self.store[self.clauses[id as usize].lits].as_ref() {
                 return Err(ProofError::Internal(
                     "recomputed conclusion differs from the search",
                 ));
@@ -458,7 +506,42 @@ impl Search<'_> {
                     }
                     let _ = write!(text, ") {} ", if *reverse { "reverse" } else { "forward" });
                 }
-                Rule::Input { .. } | Rule::EqFactor { .. } => unreachable!("handled above"),
+                Rule::EqFactor { first, second, .. } => {
+                    let premise = &parents[0];
+                    let first = *first as usize;
+                    let second = *second as usize;
+                    let (Some(first_literal), Some(second_literal)) =
+                        (premise.get(first), premise.get(second))
+                    else {
+                        return Err(ProofError::Internal(
+                            "equality factoring occurrence out of range",
+                        ));
+                    };
+                    let (
+                        inference::Atom::Equal(left, right),
+                        inference::Atom::Equal(other_left, other_right),
+                    ) = (&first_literal.atom, &second_literal.atom)
+                    else {
+                        return Err(ProofError::Internal(
+                            "equality factoring pivot is not an equation",
+                        ));
+                    };
+                    if first == second || !first_literal.positive || !second_literal.positive {
+                        return Err(ProofError::Internal(
+                            "invalid equality factoring occurrences",
+                        ));
+                    }
+                    let _ = write!(text, "  (eq-factor {node} {} ", parent_numbers[0]);
+                    clause_text(&premise[..first], &mut text);
+                    text.push(' ');
+                    clause_text(&premise[first + 1..], &mut text);
+                    for term in [left, right, other_left, other_right] {
+                        text.push(' ');
+                        term_text(term, &mut text);
+                    }
+                    text.push(' ');
+                }
+                Rule::Input { .. } | Rule::Component { .. } => unreachable!("handled above"),
             }
             substitution_text(&sigma, &mut text);
             text.push(' ');
@@ -477,6 +560,7 @@ impl Search<'_> {
             nodes: order.len(),
             by_rule,
             unchecked,
+            goal_definition_inputs: 0,
             inputs,
         })
     }

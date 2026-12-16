@@ -1,0 +1,25 @@
+[package]
+name = "fang-clause-learning"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+
+[workspace]
+
+[dependencies]
+fang-saturation = { path = "../../crates/fang-saturation" }
+fang-hash = { path = "../../crates/fang-hash" }
+fang-json = { path = "../../crates/fang-json" }
+fang-supervisor = { path = "../../crates/fang-supervisor" }
+fang-launcher = { path = "../../crates/fang-launcher" }
+fang-tptp-signed-roles = { path = "../../crates/tptp-signed-roles" }
+fang-tptp-signed-bundle = { path = "../../crates/tptp-signed-bundle" }
+fang-tptp-coverage-candidate = { path = "../../crates/tptp-coverage" }
+fang-tptp-roles = { path = "../../crates/tptp-roles" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+overflow-checks = true

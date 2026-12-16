@@ -241,6 +241,33 @@ theorem decodeSigned_witness {bytes maximumBytes values input}
 def goalSplits (input : SignedInput) : List (List RoleRow × RoleRow × List RoleRow) :=
   (splits input.rows).filter (fun split => decide (split.2.1.role = .conjecture))
 
+/-- The conjecture splits of `rows`, after the rows in `before` (kept reversed). Only
+    the kept splits are built, where `goalSplits` first builds every split, each with
+    its own copy of the rows before it: time and memory quadratic in the rows. -/
+def goalSplitsOnto : List RoleRow → List RoleRow → List (List RoleRow × RoleRow × List RoleRow)
+  | _, [] => []
+  | before, row :: after =>
+    if row.role = .conjecture then (before.reverse, row, after) :: goalSplitsOnto (row :: before) after
+    else goalSplitsOnto (row :: before) after
+
+def goalSplitsFast (input : SignedInput) : List (List RoleRow × RoleRow × List RoleRow) :=
+  goalSplitsOnto [] input.rows
+
+theorem goalSplitsOnto_eq : ∀ (rows before : List RoleRow),
+    goalSplitsOnto before rows =
+      ((splits rows).filter (fun split => decide (split.2.1.role = .conjecture))).map
+        (fun split => (before.reverse ++ split.1, split.2))
+  | [], _ => rfl
+  | row :: after, before => by
+    rw [goalSplitsOnto, goalSplitsOnto_eq after (row :: before)]
+    simp only [splits, List.filter_cons, List.filter_map, List.map_map]
+    split <;> simp_all [Function.comp_def]
+
+/-- Compiled code calls `goalSplitsFast` for `goalSplits`: equal on every input. -/
+@[csimp] theorem goalSplits_eq_fast : @goalSplits = @goalSplitsFast := by
+  funext input
+  simp [goalSplits, goalSplitsFast, goalSplitsOnto_eq]
+
 structure GoalPrepared where
   goal : Roles.Declaration Name FullFof.Formula
   replay : SignedPrepared

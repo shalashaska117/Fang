@@ -1,0 +1,5 @@
+strategy	checked_tasks
+gate-v6	24
+sel-m15	24
+sel-m20	24
+union	25

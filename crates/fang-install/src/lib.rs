@@ -9,6 +9,7 @@
 pub mod adapt;
 pub mod check_suite;
 pub mod common;
+pub mod epr_helpers;
 pub mod fetch;
 pub mod inventory;
 pub mod lean_build;

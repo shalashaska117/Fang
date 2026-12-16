@@ -3,13 +3,21 @@
 //! the exporters, with SZS output and a run record of schema "fang-v8-run-v1".
 
 pub mod bundle;
+pub mod classify;
 pub mod cli;
+pub mod epr;
+pub mod epr_kernel;
+pub mod identity;
+pub mod infinite;
+pub mod inproc;
 pub mod kernel;
+pub mod lane;
 pub mod models;
 pub mod protocol;
 pub mod run;
 pub mod signed;
 pub mod stages;
+pub mod ueq;
 pub mod verify;
 
 use std::path::{Path, PathBuf};
@@ -18,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use fang_json::{Object, Value};
 use fang_supervisor::guard::Worker;
-use fang_supervisor::{Fault, Status, Supervisor};
+use fang_supervisor::{Fault, Status, Supervisor, trace};
 
 use crate::capability::{self, Capability, DEFAULT_CHECK, LANGUAGE};
 use crate::manifest;
@@ -26,17 +34,150 @@ use crate::older::forced::{Published, Shared, processes};
 use crate::output::{Delivery, Stream, emit};
 use run::{Args, POSITIVE, Run, exit_code, output_bytes};
 
-/// The saturation search of the third version: the producers take its options before their own arguments. The
-/// schedule is the portfolio of the search gate kept for this install round.
+/// The saturation search of the third version: the producers take its options before their own arguments. This
+/// schedule is the frozen V4 schedule, benchmarks/v4-schedule/schedule-v4-frozen.txt (SHA-256
+/// c056a849c87480ca50296e2d44e911059bea42eee1b3d75fb19a13e3090f3c6d), without its final newline: 16 slices,
+/// 200 shares. It has no splitting slice, so it produces only version-8 certificates. Input with assumption roles,
+/// kernel replay and installations without the split checkers search with it.
+pub const ASSUMPTION_SEARCH_SCHEDULE: &str = concat!(
+    "1/step5,index:on,prune_passive:on;",
+    "1/step5,index:on,prune_passive:on,der:on,simplify_new:on,selection:lookahead,age_weight:1:1,",
+    "sine:2.0;",
+    "2/step5,index:on,prune_passive:on,horn_layer:on;",
+    "2/step5,index:on,prune_passive:on,selection:none;",
+    "1/step5,index:on,prune_passive:on,der:on,simplify_new:on,selection:lookahead,age_weight:1:1,",
+    "goal_constants:on,nongoal_weight:5;",
+    "1/step5,index:on,prune_passive:on,der:on,simplify_new:on,selection:lookahead,age_weight:1:1,",
+    "ordering:lpo;",
+    "3/step5,index:on,prune_passive:on,der:on,simplify_new:on,selection:lookahead,age_weight:1:1,",
+    "sine:2.0;",
+    "2/step5,index:on,prune_passive:on,selection:none,der:on,simplify_new:on;",
+    "2/step5,index:on,prune_passive:on,selection:lightest-negative;",
+    "15/step5,index:on,prune_passive:on,der:on,simplify_new:on,selection:lookahead,age_weight:1:1,",
+    "sine:2.0;",
+    "28/step5,index:on,prune_passive:on,horn_layer:on;",
+    "6/step5,index:on,prune_passive:on,selection:none;",
+    "12/step5,index:on,prune_passive:on,selection:lightest-negative;",
+    "10/step5,index:on,prune_passive:on,der:on,simplify_new:on,selection:lookahead,age_weight:1:1,",
+    "precedence:invfreq;",
+    "35/step5,index:on,prune_passive:on,selection:lookahead;",
+    "79/step5,index:on,prune_passive:on,selection:none,der:on,simplify_new:on"
+);
+/// The default schedule, benchmarks/v4-schedule/schedule-v4-candidate.txt (SHA-256
+/// 6bb1ea0259a3cca5b5c110ec2d00b9758511476f37fe286295ff268cc29f2974), without its final newline: 16 slices, 200
+/// shares, selected on the training list and compared on the validation list. Its `avatar:on` slices may produce
+/// version-9 splitting certificates, so a checked run uses it only when the split checkers are installed.
 pub const SEARCH_SCHEDULE: &str = concat!(
-    "4/step5,index:on,prune_passive:on,der:on,simplify_new:on,selection:lookahead,age_weight:1:1;",
-    "4/step5,index:on,prune_passive:on;4/step5,index:on,prune_passive:on,selection:none;",
-    "4/step5,index:on,prune_passive:on,sine:2.0;",
-    "44/step5,index:on,prune_passive:on,der:on,simplify_new:on,selection:lookahead,age_weight:1:1;",
-    "41/step5,index:on,prune_passive:on;41/step5,index:on,prune_passive:on,selection:none;",
-    "41/step5,index:on,prune_passive:on,sine:2.0;",
+    "2/step5,index:on,prune_passive:on,horn_layer:on,avatar:on;",
+    "2/step5,index:on,prune_passive:on;",
+    "2/step5,index:on,prune_passive:on,der:on,simplify_new:on,selection:lookahead,age_weight:1:1,",
+    "sine:2.0;",
+    "3/step5,index:on,prune_passive:on,horn_layer:on,avatar:on;",
+    "2/step5,index:on,prune_passive:on,selection:none;",
+    "1/step5,index:on,prune_passive:on,der:on,simplify_new:on,selection:lookahead,age_weight:1:1,",
+    "goal_constants:on,nongoal_weight:5;",
+    "1/step5,index:on,prune_passive:on,der:on,simplify_new:on,selection:lookahead,age_weight:1:1,",
+    "ordering:lpo;",
+    "12/step5,index:on,prune_passive:on,avatar:on;",
+    "6/step5,index:on,prune_passive:on,der:on,simplify_new:on,selection:lookahead,age_weight:1:1,",
+    "sine:2.0,avatar:on;",
+    "3/step5,index:on,prune_passive:on;",
     "17/step5,index:on,prune_passive:on,der:on,simplify_new:on,selection:lookahead,age_weight:1:1,",
-    "horn_layer:on"
+    "sine:2.0;",
+    "18/step5,index:on,prune_passive:on,selection:lightest-negative;",
+    "7/step5,index:on,prune_passive:on,selection:none;",
+    "55/step5,index:on,prune_passive:on,horn_layer:on;",
+    "14/step5,index:on,prune_passive:on,der:on,simplify_new:on,selection:lookahead,age_weight:1:1,",
+    "precedence:invfreq;",
+    "55/step5,index:on,prune_passive:on,selection:none,der:on,simplify_new:on,avatar:on"
+);
+/// The slice a schedule reserves for the complete lane: a refutation slice in the checked modes.
+pub const COMPLETE_BASE_SLICE: &str = "step5,index:on,prune_passive:on,equality_factoring:on";
+/// Options of a slice whose empty passive set is a satisfiability claim (`fang_saturation::search::saturation_claim`):
+/// `COMPLETE_BASE_SLICE` with the demodulation redundancy check.
+pub const COMPLETE_SLICE: &str =
+    "step5,index:on,prune_passive:on,equality_factoring:on,demod_check:on";
+
+/// A --casc schedule from `schedule`: every slice whose options are exactly `COMPLETE_BASE_SLICE` becomes
+/// `COMPLETE_SLICE`; shares, order and every other slice stay, so the lanes do not move.
+pub fn casc_schedule(schedule: &str) -> String {
+    schedule
+        .split(';')
+        .map(|slice| match slice.split_once('/') {
+            Some((share, options)) if options == COMPLETE_BASE_SLICE => {
+                format!("{share}/{COMPLETE_SLICE}")
+            }
+            _ => slice.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Enable early LRS refusal on slices that simplify new clauses, as in the measured LRS schedule.
+/// Shares and the complete slice stay unchanged. Explicit LRS settings are preserved.
+pub fn lrs_schedule(schedule: &str) -> String {
+    schedule
+        .split(';')
+        .map(|slice| match slice.split_once('/') {
+            Some((_, options))
+                if options.split(',').any(|option| option == "simplify_new:on")
+                    && !options.split(',').any(|option| option.starts_with("lrs:")) =>
+            {
+                format!("{slice},lrs:on,lrs_early:on")
+            }
+            _ => slice.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Keep the early complete lookahead slices and use one longer slice for selection of either polarity.
+/// The class schedules keep their measured slices; only the original 17-share slice is replaced.
+pub fn strategy_schedule(schedule: &str) -> String {
+    let original = "17/step5,index:on,prune_passive:on,der:on,simplify_new:on,selection:lookahead,age_weight:1:1,sine:2.0";
+    let replacement =
+        "17/step5,index:on,prune_passive:on,simplify_new:on,selection:lookahead-any,age_weight:1:1";
+    let selected = schedule
+        .split(';')
+        .map(|slice| {
+            if slice == original {
+                replacement
+            } else {
+                slice
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    lrs_schedule(&selected)
+}
+
+/// The --casc schedule, benchmarks/v4-schedule/schedule-v4-casc-saturation-v2.txt without its final newline: the
+/// default schedule with slice 1, the first slice of lane 1, given the options `COMPLETE_SLICE` at its own 2 shares,
+/// so that a saturation claim can come early; every share stays as in the default schedule. Only --casc and
+/// --check none use it: a checked run cannot report a saturation claim, so the default schedule stays as selected.
+pub const CASC_SEARCH_SCHEDULE: &str = concat!(
+    "2/step5,index:on,prune_passive:on,horn_layer:on,avatar:on;",
+    "2/step5,index:on,prune_passive:on,equality_factoring:on,demod_check:on;",
+    "2/step5,index:on,prune_passive:on,der:on,simplify_new:on,selection:lookahead,age_weight:1:1,",
+    "sine:2.0;",
+    "3/step5,index:on,prune_passive:on,horn_layer:on,avatar:on;",
+    "2/step5,index:on,prune_passive:on,selection:none;",
+    "1/step5,index:on,prune_passive:on,der:on,simplify_new:on,selection:lookahead,age_weight:1:1,",
+    "goal_constants:on,nongoal_weight:5;",
+    "1/step5,index:on,prune_passive:on,der:on,simplify_new:on,selection:lookahead,age_weight:1:1,",
+    "ordering:lpo;",
+    "12/step5,index:on,prune_passive:on,avatar:on;",
+    "6/step5,index:on,prune_passive:on,der:on,simplify_new:on,selection:lookahead,age_weight:1:1,",
+    "sine:2.0,avatar:on;",
+    "3/step5,index:on,prune_passive:on;",
+    "17/step5,index:on,prune_passive:on,der:on,simplify_new:on,selection:lookahead,age_weight:1:1,",
+    "sine:2.0;",
+    "18/step5,index:on,prune_passive:on,selection:lightest-negative;",
+    "7/step5,index:on,prune_passive:on,selection:none;",
+    "55/step5,index:on,prune_passive:on,horn_layer:on;",
+    "14/step5,index:on,prune_passive:on,der:on,simplify_new:on,selection:lookahead,age_weight:1:1,",
+    "precedence:invfreq;",
+    "55/step5,index:on,prune_passive:on,selection:none,der:on,simplify_new:on,avatar:on"
 );
 const SCHEMA: &str = "fang-v8-run-v1";
 const SCOPE: &str =
@@ -47,32 +188,10 @@ const FORCED_EXIT: u8 = 9;
 /// `fang --self-check`: the capability's fields, the running launcher and every pinned file, hashed against
 /// the installation.
 fn self_check(capability_path: &Path) -> ExitCode {
+    // Every pinned file is hashed in full; the identity record is rewritten from the result (`identity::refresh`).
     let result = Capability::load(capability_path).and_then(|capability| {
         capability::check_launcher(&capability).map_err(Fault::Value)?;
-        let pins = capability.pins();
-        for pin in &pins {
-            let changed = || {
-                Fault::Value(format!(
-                    "Pinned version-8 dependency changed: {}",
-                    pin.path.display()
-                ))
-            };
-            let mut check = || Ok::<(), ()>(());
-            let limit = fang_hash::DEFAULT_FILE_LIMIT;
-            let plain =
-                fang_hash::hash_file(&pin.path, limit, &mut check).map_err(|_| changed())?;
-            if plain.0 != pin.sha256 {
-                return Err(changed());
-            }
-            if let Some(chunked) = &pin.chunked_sha256 {
-                let (digest, _) = fang_hash::hash_file_chunked(&pin.path, limit, 0, &mut check)
-                    .map_err(|_| changed())?;
-                if format!("{}{digest}", capability::CHUNKED_TAG) != *chunked {
-                    return Err(changed());
-                }
-            }
-        }
-        Ok(pins.len())
+        identity::refresh(&capability)
     });
     match result {
         Ok(count) => {
@@ -159,6 +278,7 @@ pub fn run(worker: Worker, arguments: Vec<String>, capability: &Path) -> ExitCod
         return self_check(capability);
     }
     let started = Instant::now();
+    trace::mark("v8-run");
     let mut record = Object::new();
     record.set("schema", SCHEMA);
     record.set("state", "starting");
@@ -186,6 +306,7 @@ pub fn run(worker: Worker, arguments: Vec<String>, capability: &Path) -> ExitCod
         &mut root,
         started,
     );
+    let refused = outcome.is_err();
     let (status, reason, stage) = match outcome {
         Ok(Attempt::Help(text)) => {
             let printed = worker.finalize(|| {
@@ -209,6 +330,10 @@ pub fn run(worker: Worker, arguments: Vec<String>, capability: &Path) -> ExitCod
         ),
         Err(other) => ("Error".to_string(), other.reason(), "adapter".to_string()),
     };
+    // A refusal before the run directory exists leaves no record to read.
+    if refused && root.is_none() {
+        state_refusal(&reason);
+    }
     if let Some(run) = held.as_mut() {
         record = std::mem::take(&mut run.manifest);
     }
@@ -224,8 +349,23 @@ pub fn run(worker: Worker, arguments: Vec<String>, capability: &Path) -> ExitCod
     );
     record.set("output_delivery", pending());
     published.publish(&record, supervisor);
+    trace::mark("finalize");
     let ended = worker.finalize(|| conclude(&mut held, &mut record, status, root.as_deref()));
     ExitCode::from(ended.unwrap_or(FORCED_EXIT))
+}
+
+/// The reason of a refusal that left no run record, on stderr as `fang: <reason>`, its first word in lower case
+/// unless it is an acronym. A closed or full stderr must not cost the status line, so a failed write is ignored.
+fn state_refusal(reason: &str) {
+    use std::io::Write;
+    let mut chars = reason.chars();
+    let text = match (chars.next(), chars.next()) {
+        (Some(first), Some(second)) if first.is_uppercase() && second.is_lowercase() => {
+            first.to_lowercase().chain(reason.chars().skip(1)).collect()
+        }
+        _ => reason.to_string(),
+    };
+    let _ = writeln!(std::io::stderr(), "fang: {text}");
 }
 
 /// The `try` body of the Python adapter's `main`: arguments, limits, the run directory, the first record, the
@@ -244,6 +384,10 @@ fn attempt(
     let values = match cli::arguments(arguments, true) {
         cli::Parsed::Help(text) => return Ok(Attempt::Help(text)),
         cli::Parsed::Refused(message) => {
+            // The status names the problem when the command line got as far as its input; `run` states the reason.
+            if let Some(input) = cli::input_of(arguments) {
+                record.set("problem_id", run::problem_name(&input));
+            }
             return Err(run::failure(
                 Status::Error,
                 format!("Invalid command arguments: {message}"),
@@ -253,19 +397,64 @@ fn attempt(
         cli::Parsed::Values(values) => values,
     };
     let args = Args::from_values(&values)?;
+    trace::mark("arguments");
     record.set("check", args.check.as_str());
     record.set("check_source", args.check_source.as_str());
     record.set("output", args.output.as_str());
     record.set("problem_id", run::problem_name(&args.input));
     published.publish(record, None);
+    if args.check == "kernel" && !run::kernel_limits_met(&args) {
+        return Err(run::failure(
+            Status::Inappropriate,
+            run::kernel_below(),
+            "capability",
+        ));
+    }
+    // The bounded, regular-file capability reader runs before activation. No input or runtime
+    // inventory is read until the optional EPR command budget exists. The original started time
+    // includes capability parsing in that deadline. Packages without EPR retain their old contract.
     run::requested_features(&args, capability_path)?;
+    // Only a kernel run reads the capability before its run directory exists, to decide whether the EPR
+    // kernel needs the command cgroup. Every other run keeps the earlier order, in which a missing or
+    // invalid capability still gets a run directory and an Error record.
+    let early = if args.check == "kernel" {
+        Some(Capability::load(capability_path)?)
+    } else {
+        None
+    };
+    // Kernel services have their own process groups. The command slice includes both guard
+    // processes and the wrapper's child slices, so their memory and lifetime stay bounded together.
+    let command_lifetime = if early
+        .as_ref()
+        .is_some_and(|capability| capability.section("epr_kernel").is_some())
+    {
+        let limits = fang_epr_runtime::lifetime::Limits {
+            wall_seconds: args.wall_seconds.floor() as u64,
+            memory_mib: args.memory_mib,
+            tasks: 512,
+        };
+        Some(
+            fang_epr_runtime::lifetime::Lifetime::start_command(limits, started, worker.outer())
+                .map_err(|e| run::failure(Status::Error, e, "command-budget"))?,
+        )
+    } else {
+        None
+    };
+    trace::mark("features");
     let mut supervisor = Supervisor::new(run::limits(&args), Some(started))?;
+    trace::mark("supervisor");
     supervisor.set_cancel_token(worker.cancel_token());
     let root: PathBuf = std::path::absolute(&args.artifacts)
         .map_err(Fault::at(&args.artifacts))?
         .components()
         .collect();
     manifest::create_run_root(&root).map_err(Fault::at(&root))?;
+    if let Some(lifetime) = &command_lifetime {
+        lifetime
+            .write_record(&root.join("command-lifetime.properties"))
+            .map_err(|e| run::failure(Status::Error, e, "command-budget"))?;
+    }
+    trace::mark("run-root");
     *owned = Some(root.clone());
     published.own(&root);
     record.set("state", "running");
@@ -278,13 +467,15 @@ fn attempt(
     );
     record.set(
         "resource_method",
-        "One monotonic deadline; sampled adapter and owned-descendant RSS, not an address-space cap",
+        if command_lifetime.is_some() { "Command-wide systemd cgroup v2: guard, worker, producers and kernel services; one deadline, aggregate memory, swap zero and task limit" }
+        else { "One monotonic deadline; sampled adapter and owned-descendant RSS, not an address-space cap" },
     );
     record.set(
         "engine_limits",
         "Producer defaults of the accepted v8 producer; no search-limit flag",
     );
     fang_supervisor::write_json(&root.join("manifest.json"), &Value::Object(record.clone()))?;
+    trace::mark("record-written");
     published.publish(record, Some(&supervisor));
     if args.auto_artifacts {
         let mut message = b"Fang artifacts: ".to_vec();
@@ -308,7 +499,11 @@ fn attempt(
             Delivery::Failed(error) => return Err(Fault::Os(error)),
         }
     }
-    let capability = Capability::load(capability_path)?;
+    let capability = match early {
+        Some(capability) => capability,
+        None => Capability::load(capability_path)?,
+    };
+    trace::mark("capability");
     let run = held.insert(Run::new(
         args,
         supervisor,
@@ -317,9 +512,22 @@ fn attempt(
         capability,
     ));
     run.published = Some(published.clone());
+    run.command_lifetime = command_lifetime;
+    if inproc::applies(&run.capability, &run.args.check) {
+        let shared_kib = run
+            .args
+            .memory_mib
+            .saturating_sub(stages::STAGE_ORDER.memory_margin_mib)
+            .saturating_mul(1024);
+        run.inproc = Some(inproc::InProc::new(&run.capability, shared_kib, &run.root));
+        run.manifest
+            .set("producers", "in process (single-process --casc)");
+    }
     let result = run::pipeline(run);
+    trace::mark("pipeline-end");
     published.publish(&run.manifest, Some(&run.supervisor));
     let (status, reason) = result?;
+    run.record_command_usage()?;
     run.supervisor.check_default()?;
     Ok(Attempt::Finished(status, reason))
 }
@@ -332,6 +540,7 @@ fn conclude(
     mut status: String,
     root: Option<&Path>,
 ) -> u8 {
+    trace::mark("conclude");
     let positive = |status: &str| POSITIVE.contains(&status);
     let documents = match held.as_mut() {
         Some(run) if positive(&status) => {
@@ -342,6 +551,7 @@ fn conclude(
         }
         _ => Vec::new(),
     };
+    trace::mark("documents");
     let mut output = output_bytes(record, &status, &documents);
     if positive(&status)
         && let Some(run) = held.as_mut()
@@ -371,6 +581,7 @@ fn conclude(
             output = output_bytes(record, &status, &[]);
         }
     }
+    trace::mark("checkpoint-terminal");
     let live = supervisor.filter(|_| positive(&status));
     let deadline = live.map_or_else(
         || Instant::now() + Duration::from_millis(150),
@@ -431,9 +642,53 @@ fn conclude(
             incomplete(record);
         }
     }
+    trace::mark("status-written");
     if let Some(path) = &path {
         let supervisor = supervisor.filter(|_| positive(&status));
         status = manifest::terminal_checkpoint(path, record, supervisor, &positive, &exit_code);
     }
+    trace::mark("checkpoint-final");
     u8::try_from(exit_code(&status)).unwrap_or(ERROR_EXIT)
+}
+
+#[cfg(test)]
+mod strategy_tests {
+    use super::*;
+
+    #[test]
+    fn new_selection_keeps_shares_lanes_and_the_complete_slice() {
+        for schedule in [SEARCH_SCHEDULE, CASC_SEARCH_SCHEDULE] {
+            let before = lrs_schedule(schedule);
+            let after = strategy_schedule(schedule);
+            let old: Vec<_> = before.split(';').collect();
+            let new: Vec<_> = after.split(';').collect();
+            assert_eq!(old.len(), new.len());
+            for (index, (old, new)) in old.iter().zip(&new).enumerate() {
+                assert_eq!(
+                    old.split_once('/').unwrap().0,
+                    new.split_once('/').unwrap().0
+                );
+                if index == 10 {
+                    assert!(new.contains("selection:lookahead-any"));
+                    assert!(new.contains("lrs:on,lrs_early:on"));
+                    assert!(!new.contains("der:on"));
+                    assert!(!new.contains("sine:"));
+                } else {
+                    assert_eq!(old, new);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn measured_schedules_keep_their_options() {
+        for measured in [
+            classify::portfolio(classify::Class::Cnf, 4).unwrap(),
+            classify::selected(classify::Class::Cnf, 4).unwrap(),
+        ] {
+            assert_eq!(strategy_schedule(measured), lrs_schedule(measured));
+            let casc = casc_schedule(measured);
+            assert_eq!(strategy_schedule(&casc), lrs_schedule(&casc));
+        }
+    }
 }

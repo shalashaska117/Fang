@@ -276,6 +276,97 @@ def groupFormula (names : Body.Names) (problem : Equality.Problem) :
   | .ok formulas => .ok (conjunction formulas)
   | .error reason => .error reason
 
+/-! `groupFormula` with the name tables as arrays. `TstpExport.symbolName` reads a table by
+    `List` index, so naming the group costs the symbol occurrences times the symbols. -/
+
+/-- `TstpExport.symbolName` on an array. -/
+def symbolNameIn (symbols : Array Frontend.Symbol) (index arity : Nat) : Except String String := do
+  let some value := symbols[index]? | throw "export-error: unknown symbol"
+  if !TstpExport.printableName value.name || value.arity != some arity then
+    throw "export-error: symbol name or arity mismatch"
+  pure value.name
+
+theorem symbolNameIn_eq (symbols : List Frontend.Symbol) (index arity : Nat) :
+    symbolNameIn symbols.toArray index arity = TstpExport.symbolName symbols index arity := by
+  simp only [symbolNameIn, TstpExport.symbolName, List.getElem?_toArray] <;> rfl
+
+mutual
+def namedTermIn (symbols : Array Frontend.Symbol) : Fang.Term → Except String Source.Term
+  | .var index => .ok (.var s!"X{index}")
+  | .app index arguments =>
+    match symbolNameIn symbols index arguments.length, namedTermsIn symbols arguments with
+    | .ok symbol, .ok named => .ok (.app symbol named)
+    | .error reason, _ => .error reason
+    | .ok _, .error reason => .error reason
+
+def namedTermsIn (symbols : Array Frontend.Symbol) : List Fang.Term → Except String (List Source.Term)
+  | [] => .ok []
+  | first :: rest =>
+    match namedTermIn symbols first, namedTermsIn symbols rest with
+    | .ok head, .ok tail => .ok (head :: tail)
+    | .error reason, _ => .error reason
+    | .ok _, .error reason => .error reason
+end
+
+mutual
+theorem namedTermIn_eq (symbols : List Frontend.Symbol) :
+    ∀ term, namedTermIn symbols.toArray term = namedTerm symbols term
+  | .var _ => by simp only [namedTermIn, namedTerm]
+  | .app index arguments => by
+    simp only [namedTermIn, namedTerm, symbolNameIn_eq, namedTermsIn_eq symbols arguments] <;> rfl
+
+theorem namedTermsIn_eq (symbols : List Frontend.Symbol) :
+    ∀ terms, namedTermsIn symbols.toArray terms = namedTerms symbols terms
+  | [] => by simp only [namedTermsIn, namedTerms]
+  | first :: rest => by
+    simp only [namedTermsIn, namedTerms, namedTermIn_eq symbols first, namedTermsIn_eq symbols rest] <;> rfl
+end
+
+def namedLiteralIn (functions predicates : Array Frontend.Symbol) (value : Equality.Literal) :
+    Except String EqualitySource.Literal :=
+  match value.atom with
+  | .predicate atom =>
+    match symbolNameIn predicates atom.pred atom.args.length, namedTermsIn functions atom.args with
+    | .ok symbol, .ok arguments => .ok ⟨value.positive, .predicate symbol arguments⟩
+    | .error reason, _ => .error reason
+    | .ok _, .error reason => .error reason
+  | .equal left right =>
+    match namedTermIn functions left, namedTermIn functions right with
+    | .ok leftNamed, .ok rightNamed => .ok ⟨value.positive, .equal leftNamed rightNamed⟩
+    | .error reason, _ => .error reason
+    | .ok _, .error reason => .error reason
+
+theorem namedLiteralIn_eq (names : Body.Names) :
+    namedLiteralIn names.functions.toArray names.predicates.toArray = namedLiteral names := by
+  funext value
+  unfold namedLiteralIn namedLiteral
+  cases value.atom <;> simp only [symbolNameIn_eq, namedTermsIn_eq, namedTermIn_eq] <;> rfl
+
+def clauseFormulaIn (functions predicates : Array Frontend.Symbol) (clause : Equality.Clause) :
+    Except String NamedQuantifiedEquality.Formula :=
+  match clause.mapM (namedLiteralIn functions predicates) with
+  | .ok literals => .ok (closeOver (clauseBinders literals) (disjunction (literals.map literalFormula)))
+  | .error reason => .error reason
+
+theorem clauseFormulaIn_eq (names : Body.Names) :
+    clauseFormulaIn names.functions.toArray names.predicates.toArray = clauseFormula names := by
+  funext clause
+  simp only [clauseFormulaIn, clauseFormula, namedLiteralIn_eq] <;> rfl
+
+/-- `groupFormula` with each name table converted to an array once. -/
+def groupFormulaFast (names : Body.Names) (problem : Equality.Problem) :
+    Except String NamedQuantifiedEquality.Formula :=
+  let functions := names.functions.toArray
+  let predicates := names.predicates.toArray
+  match problem.mapM (clauseFormulaIn functions predicates) with
+  | .ok formulas => .ok (conjunction formulas)
+  | .error reason => .error reason
+
+/-- Compiled code calls `groupFormulaFast` for `groupFormula`: equal on every argument, errors included. -/
+@[csimp] theorem groupFormula_eq_fast : @groupFormula = @groupFormulaFast := by
+  funext names problem
+  simp only [groupFormulaFast, groupFormula, clauseFormulaIn_eq] <;> rfl
+
 def groupText (names : Body.Names) (problem : Equality.Problem) : Except String String :=
   match groupFormula names problem with
   | .ok formula => FormulaText.render formula

@@ -1,10 +1,7 @@
 /- Copyright (c) 2026 Pietro Pellegrino. BSD 3-Clause license.
-   Shared native limits, from the limit and certificate measurements of
-   2026-11-04. Symbol caps include all confirmation runs.
-   Depth 2,712 finished with the combined record; 2,984 is its ten-percent
-   margin. A resource guard still applies below each cap. The per-block caps
-   use the measured worst shape and can refuse larger blocks of faster shapes.
-   The Skolem operation budget stays at 16,000,000 to preserve prior admissions.
+   The native decoder and the three Rust front ends handle the depth bound
+   on a four MiB stack. Formula size, Skolem storage and work have separate
+   guards. A shape below one cap can still reach another.
    Input and model-certificate byte limits remain one MiB. -/
 import OriginalReplay
 
@@ -23,7 +20,7 @@ def certificateLimit : Nat := 5081233
 def declarationLimit : Nat := 65536
 
 /-- Shared formula height for the byte decoder and all replay stages. -/
-def formulaDepthLimit : Nat := 2984
+def formulaDepthLimit : Nat := 4096
 
 /-- Formula-size threshold used by definitional clausification. -/
 def namingThreshold : Nat := 8
@@ -31,26 +28,27 @@ def namingThreshold : Nat := 8
 /-- Predicate slots, including the reserved equality slot. -/
 def maximumPredicates : Usize := 74339#usize
 
-/-- Literals in one clause at equality conversion. -/
-def maximumLiterals : Usize := 256#usize
+/-- Literals in a CNF clause at equality conversion. FOF distribution keeps
+    its separate per-clause bound to limit intermediate products. -/
+def maximumLiterals : Usize := 512#usize
 
 /-- Skolem credits apply to the whole task; removal and clausification credits
     apply separately to each FOF block. Unmeasured per-formula limits stay fixed. -/
 def replayLimits : FangOriginalReplay.Limits := {
   skolem := {
     core := {
-      max_formula_depth := 2984#usize, max_formula_nodes := 10000#usize,
+      max_formula_depth := 4096#usize, max_formula_nodes := 20000#usize,
       max_term_depth := 64#usize, max_input_term_nodes := 100000#usize,
       max_clauses := 1000#usize, max_literals_per_clause := 256#usize,
-      max_literals := 100000#usize, max_stored_nodes := 7943814#usize,
-      max_operations := 16000000#usize, max_binders := 10000#usize }
+      max_literals := 100000#usize, max_stored_nodes := 16000000#usize,
+      max_operations := 32000000#usize, max_binders := 10000#usize }
     max_declarations := 65536#usize, max_functions := 83412#usize,
     max_skolem_symbols := 30675#usize }
   removal := {
-    max_formula_depth := 2984#usize, max_operations := 5000000#usize,
+    max_formula_depth := 4096#usize, max_operations := 5000000#usize,
     max_output_nodes := 1000000#usize }
   clausification := {
-    max_formula_depth := 2984#usize, max_formula_nodes := 10000#usize,
+    max_formula_depth := 4096#usize, max_formula_nodes := 20000#usize,
     max_term_depth := 64#usize, max_input_term_nodes := 100000#usize,
     max_clauses := 36045#usize, max_literals_per_clause := 256#usize,
     max_literals := 423500#usize, max_stored_nodes := 6657931#usize,

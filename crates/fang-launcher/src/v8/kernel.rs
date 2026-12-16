@@ -44,12 +44,33 @@ fn ascii_json(data: &[u8]) -> Option<Value> {
     fang_supervisor::strict_json(data).ok()
 }
 
+/// The sealed-byte caps shared by the witness and the installed kernel entry.
+fn kernel_byte_limits(source_bytes: usize, certificate_bytes: usize) -> Result<(), Fault> {
+    for (name, length, limit) in [
+        ("input", source_bytes, 4096),
+        ("certificate", certificate_bytes, 65536),
+    ] {
+        if length > limit {
+            return Err(failure(
+                Status::ResourceOut,
+                format!("Kernel {name} exceeds its {limit}-byte limit"),
+                "kernel-limits",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Replay the captured pair in the kernel; Unsatisfiable only on KernelChecked.
 pub fn kernel_check(
     run: &mut Run,
     source: &Snapshot,
     certificate: &Snapshot,
 ) -> Result<(String, String), Fault> {
+    let mut check = || run.supervisor.check_default();
+    source.verify(&mut check)?;
+    certificate.verify(&mut check)?;
+    kernel_byte_limits(source.data.len(), certificate.data.len())?;
     let witness = run.binary("kernel", "witness");
     let entry = run.binary("kernel", "entry");
     let installation = run.binary("kernel", "installation");
@@ -173,4 +194,39 @@ pub fn kernel_check(
         format!("Kernel replay gave no result ({described})"),
         "kernel",
     ))
+}
+
+#[cfg(test)]
+mod byte_limit_tests {
+    use super::*;
+
+    #[test]
+    fn kernel_caps_are_inclusive() {
+        assert!(kernel_byte_limits(4095, 65535).is_ok());
+        assert!(kernel_byte_limits(4096, 65536).is_ok());
+    }
+
+    #[test]
+    fn kernel_over_cap_pairs_are_resource_refusals() {
+        for (input, certificate, expected) in [
+            (4097, 65536, "Kernel input exceeds its 4096-byte limit"),
+            (
+                4096,
+                65537,
+                "Kernel certificate exceeds its 65536-byte limit",
+            ),
+            (
+                usize::MAX,
+                usize::MAX,
+                "Kernel input exceeds its 4096-byte limit",
+            ),
+        ] {
+            let Err(Fault::Failure(refused)) = kernel_byte_limits(input, certificate) else {
+                panic!("expected a resource refusal");
+            };
+            assert_eq!(refused.status, Status::ResourceOut);
+            assert_eq!(refused.stage, "kernel-limits");
+            assert_eq!(refused.reason, expected);
+        }
+    }
 }

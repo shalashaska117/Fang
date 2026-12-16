@@ -12,6 +12,7 @@ use fang_supervisor::guard;
 const INTERNAL: &str = "--fang-internal";
 
 fn main() -> ExitCode {
+    fang_supervisor::trace::mark("main");
     let mut leading = std::env::args_os().skip(1);
     if leading.next().is_some_and(|first| first == INTERNAL) {
         // An internal stage runs inside the calling worker's process group, without a guard of its own, so
@@ -48,7 +49,9 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            fang_launcher::dispatch::run(worker, arguments)
+            let code = fang_launcher::dispatch::run(worker, arguments);
+            fang_supervisor::trace::mark("worker-return");
+            code
         }
         Err(error) => {
             eprintln!("fang: cannot start the command: {error}");

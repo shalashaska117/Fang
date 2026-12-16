@@ -1,0 +1,19 @@
+[package]
+name = "fang-epr-signed"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+license = "BSD-3-Clause"
+description = "Signed EPR tasks: goal selection and the shared preparation limits for the EPR producer."
+
+[dependencies]
+epr = { package = "fang-epr-core", path = "../epr-core" }
+fang = { path = "../.." }
+fang-models = { path = "../fang-models" }
+fang-tptp-signed-roles = { path = "../tptp-signed-roles" }
+fang-tptp-full-frontend-candidate = { package = "fang-tptp-roles", path = "../tptp-roles" }
+fang-tptp-coverage-candidate = { path = "../tptp-coverage" }
+
+[lints.rust]
+unsafe_code = "forbid"

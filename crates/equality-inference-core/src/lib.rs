@@ -46,6 +46,8 @@ impl Default for Limits {
 pub enum Error {
     PivotIndex,
     ExpectedNegativeEquality,
+    ExpectedPositiveEquality,
+    SameOccurrence,
     NotEqualized,
     UnknownFunction,
     FunctionArity,
@@ -365,3 +367,5 @@ pub fn equality_resolution(
         statistics: work,
     })
 }
+
+include!("eq_factor.rs");

@@ -1,0 +1,1 @@
+fof(a,axiom,![X]:(p(X)=>q(X))).fof(b,axiom,p(a)).fof(g,conjecture,?[X]:(q(X)&p(X))).

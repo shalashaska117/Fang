@@ -3,6 +3,7 @@
    Rust chooses fresh names; this independent checker does not generate them. -/
 import EqualityBody
 import ExtendedTables
+import FangFastNodup
 
 namespace Fang.QuantifiedEqualityTstp.Naming
 
@@ -20,6 +21,17 @@ def originalNames (functions predicates : List (String × Nat)) : List String :=
 def fresh (original : List String) (extra : List Frontend.Symbol) : Bool :=
   decide (extra.map Frontend.Symbol.name).Nodup &&
     (extra.map Frontend.Symbol.name).all (fun value => !original.contains value)
+
+/-- `fresh` with hash sets for the duplicate and membership tests. -/
+def freshFast (original : List String) (extra : List Frontend.Symbol) : Bool :=
+  FangFastNodup.nodup (extra.map Frontend.Symbol.name) &&
+    (let originals := Std.HashSet.ofList original
+     (extra.map Frontend.Symbol.name).all (fun value => !originals.contains value))
+
+/-- Compiled code calls `freshFast` for `fresh`: equal on every argument. -/
+@[csimp] theorem fresh_eq_fast : @fresh = @freshFast := by
+  funext original extra
+  simp only [fresh, freshFast, FangFastNodup.nodup_eq_decide, Std.HashSet.contains_ofList]
 
 theorem fresh_spec {original extra} (checked : fresh original extra = true) :
     (extra.map Frontend.Symbol.name).Nodup ∧

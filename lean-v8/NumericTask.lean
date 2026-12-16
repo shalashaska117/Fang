@@ -2,6 +2,7 @@
    Signed numeric tasks: complete original tables first, then one task per original goal. -/
 import RoleModels
 import ExpandedSource
+import FangFastEncoding
 
 namespace Fang.TptpCandidate.Roles.Numeric
 open FullFof
@@ -135,6 +136,36 @@ def readRoleRows (functions predicates : Arity.Table) :
     let block ← Integration.readBody functions predicates value.original.body
     let tail ← readRoleRows functions predicates rest
     pure (⟨value.role, ⟨value.original, block⟩⟩ :: tail)
+
+/-- `readRoleRows` with the symbol identifier functions as arguments. -/
+def readRoleRowsBy (functionId predicateId : Arity.Symbol → Nat) (equalitySlot : Nat) :
+    List Bytes.Entry → Option (List RoleRow)
+  | [] => some []
+  | value :: rest => do
+    let block ← FangFastEncoding.readBodyBy functionId predicateId equalitySlot value.original.body
+    let tail ← readRoleRowsBy functionId predicateId equalitySlot rest
+    pure (⟨value.role, ⟨value.original, block⟩⟩ :: tail)
+
+/-- `readRoleRows` with one hash index per table, built before any row is read. -/
+def readRoleRowsFast (functions predicates : Arity.Table) (values : List Bytes.Entry) : Option (List RoleRow) :=
+  let functionIndex := FangFastEncoding.indexOf functions
+  let predicateIndex := FangFastEncoding.indexOf predicates
+  let functionCount := functions.length
+  let predicateCount := predicates.length
+  readRoleRowsBy (FangFastEncoding.lookup functionCount functionIndex)
+    (FangFastEncoding.lookup predicateCount predicateIndex) predicateCount values
+
+theorem readRoleRows_by (functions predicates : Arity.Table) : ∀ values,
+    readRoleRows functions predicates values =
+      readRoleRowsBy (Arity.id functions) (Arity.id predicates) predicates.length values
+  | [] => rfl
+  | value :: rest => by
+    simp only [readRoleRows, readRoleRowsBy, FangFastEncoding.readBody_by, readRoleRows_by functions predicates rest]
+
+/-- Compiled code calls `readRoleRowsFast` for `readRoleRows`: equal on every argument. -/
+@[csimp] theorem readRoleRows_eq_fast : @readRoleRows = @readRoleRowsFast := by
+  funext functions predicates values
+  simp only [readRoleRowsFast, FangFastEncoding.lookup_fun_eq_id, readRoleRows_by]
 
 structure SignedInput where
   functions : Arity.Table

@@ -92,3 +92,28 @@ fn only_the_selected_conjecture_has_an_origin() {
         assert_eq!(prepared.origins.len(), 2);
     }
 }
+
+/// Preparation counts the original symbols; Skolem functions follow the original functions and naming predicates
+/// the original predicates.
+#[test]
+fn original_symbols_are_counted() {
+    let input = b"fof(a,axiom,?[X]:p(c,X)).fof(b,axiom,(q(c)<=>(r(c)&s(c)))|(q(d)<=>(r(d)&s(d)))).\
+                  fof(g,conjecture,p(c,d)).";
+    let legacy = prepare_task(input, Selection::Goal(0), &Limits::default()).unwrap();
+    assert_eq!(legacy.original_functions, 2);
+    assert_eq!(legacy.function_arities, vec![0, 0, 0]);
+    assert_eq!(legacy.original_predicates, 4);
+    assert_eq!(legacy.predicate_arities.len(), 4);
+    let named = fang_tptp_signed_roles::prepare_task_named(
+        input,
+        Selection::Goal(0),
+        &Limits::default(),
+        2,
+    )
+    .unwrap();
+    check(&named);
+    assert_eq!(named.original_functions, 2);
+    assert_eq!(named.original_predicates, 4);
+    assert!(named.predicate_arities.len() > 4);
+    assert_eq!(named.predicate_arities[..4], legacy.predicate_arities[..]);
+}

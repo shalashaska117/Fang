@@ -1,0 +1,18 @@
+[package]
+name = "fang-epr-runtime"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+autobins = false
+[dependencies]
+fang-supervisor = { path = "../fang-supervisor" }
+fang-hash = { path = "../fang-hash" }
+[lints.rust]
+unsafe_code = "forbid"
+[[bin]]
+name = "fang-epr-kernel-wrapper-v11"
+path = "src/main.rs"
+[[bin]]
+name = "fang-epr-command-probe"
+path = "src/bin/command-probe.rs"

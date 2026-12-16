@@ -1,7 +1,8 @@
 /- Copyright (c) 2026 Pietro Pellegrino. BSD 3-Clause license.
    Version-8 envelope for expanded original input. Everything after the header
-   is the unchanged ordered equality node grammar used by versions 5 and 7. -/
+   uses the V4 equality-factoring extension; versions 5 and 7 keep the legacy grammar. -/
 import EqualityOrderedCertificateInput
+import FangFastWellFormed
 
 namespace Fang.TptpCandidate.FullFof.Integration
 
@@ -21,7 +22,7 @@ def v8Certificate (fuel : Nat) : Fang.Frontend.Parser Fang.Equality.Ordered.Cert
   Fang.Frontend.expect "preprocessing"
   Fang.Frontend.expect v8Marker
   Fang.Frontend.expect ")"
-  let (steps, finalId) ← Fang.EqualityOrderedCertificateInput.nodes fuel 0
+  let (steps, finalId) ← Fang.EqualityOrderedCertificateInput.v4Nodes fuel 0
   Fang.Frontend.expect ")"
   if (← Fang.Frontend.peek).isSome then Fang.Frontend.fail "invalid-certificate: trailing tokens"
   pure { steps, final := finalId }
@@ -46,6 +47,20 @@ def checkProblem (problem : Fang.Equality.Problem) (functions predicates : List 
       !(Fang.EqualityOrderedCertificateInput.certificateWellFormed functions predicates parsed) then
     .error .signature
   else (Fang.Equality.Ordered.check problem parsed).mapError .inference
+
+/-- `checkProblem` with the problem checked by `FangFastWellFormed.problemWellFormed`. -/
+def checkProblemFast (problem : Fang.Equality.Problem) (functions predicates : List Nat)
+    (proof : String) : Except CertificateError Unit := do
+  let parsed ← (decodeV8 proof).mapError .certificate
+  if !(FangFastWellFormed.problemWellFormed functions predicates problem) ||
+      !(Fang.EqualityOrderedCertificateInput.certificateWellFormed functions predicates parsed) then
+    .error .signature
+  else (Fang.Equality.Ordered.check problem parsed).mapError .inference
+
+/-- Compiled code calls `checkProblemFast` for `checkProblem`: equal on every argument, errors included. -/
+@[csimp] theorem checkProblem_eq_fast : @checkProblem = @checkProblemFast := by
+  funext problem functions predicates proof
+  simp only [checkProblem, checkProblemFast, FangFastWellFormed.problemWellFormed_eq]
 
 theorem checkProblem_success {problem functions predicates proof}
     (accepted : checkProblem problem functions predicates proof = .ok ()) :

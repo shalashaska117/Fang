@@ -1,0 +1,8 @@
+(fang-proof 8
+  (preprocessing expanded-fof-equality-skolem-distributive-v1)
+  (input 0 0)
+  (input 1 1)
+  (input 2 2)
+  (resolve 3 0 1 2 0 (subst) (clause (neg (pred 0))))
+  (resolve 4 3 0 1 0 (subst) (clause))
+  (final 4))

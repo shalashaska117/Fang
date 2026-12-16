@@ -1,0 +1,24 @@
+[package]
+name = "fang-epr-kernel-generator"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+license = "BSD-3-Clause"
+
+
+[dependencies]
+fang = { path = "../.." }
+fang-tptp-signed-roles = { path = "../tptp-signed-roles" }
+fang-tptp-signed-bundle = { path = "../tptp-signed-bundle" }
+fang-tptp-coverage-candidate = { path = "../tptp-coverage" }
+fang-tptp-full-frontend-candidate = { package = "fang-tptp-roles", path = "../tptp-roles" }
+fang-quantified-fof-core = { path = "../quantified-fof-core" }
+fang-skolem-core = { path = "../skolem-core" }
+fang-binder-removal-core = { path = "../binder-removal-core" }
+fang-fof-core = { path = "../fof-core" }
+fang-equality-inference-core = { path = "../equality-inference-core" }
+
+[lints.rust]
+unsafe_code = "forbid"
+

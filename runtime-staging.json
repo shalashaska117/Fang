@@ -1,5 +1,5 @@
 {
-  "source": "/mnt/c/Users/ppell/Desktop/Github/Fang",
+  "source": ".",
   "source_sha256": {
     "experiments/fof-quantified/equality-versioned/kernel-v8/v8/fang-kernel/Cargo.toml": "c8ee1e1d676a8e15c210a1994f5320fc71a9b688f029fc7b73cd9f541c7349c8",
     "experiments/fof-quantified/equality-versioned/kernel-v8/v8/fang-kernel/src/bin/entry.rs": "9eab193550f532edeb4747b412852ff98abcc9bd2c97d943a63a136c104a80af",

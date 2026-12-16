@@ -11,10 +11,11 @@ fn encoded(input: &str) -> Encoded {
 }
 
 #[test]
-fn six_premise_roles_keep_original_role_and_body() {
+fn seven_premise_roles_keep_original_role_and_body() {
     for (word, role) in [
         ("axiom", Role::Axiom),
         ("hypothesis", Role::Hypothesis),
+        ("assumption", Role::Assumption),
         ("definition", Role::Definition),
         ("lemma", Role::Lemma),
         ("theorem", Role::Theorem),
@@ -39,7 +40,7 @@ fn six_premise_roles_keep_original_role_and_body() {
 
 #[test]
 fn unsupported_and_unknown_roles_are_distinct() {
-    for role in ["assumption", "plain", "type", "interpretation", "logic"] {
+    for role in ["plain", "type", "interpretation", "logic"] {
         let input = format!("fof(a,{role},p).");
         assert_eq!(
             parse(input.as_bytes(), &Limits::default())
@@ -260,4 +261,35 @@ fn inherited_caps_still_apply_to_every_source_goal() {
             .unwrap()
             .is_err()
     );
+}
+
+#[test]
+fn assumption_is_a_premise_of_every_goal_task() {
+    let input = "fof(a,assumption,p).fof(h,axiom,p=>q).fof(c,conjecture,q).fof(d,conjecture,p).";
+    let parsed = parse(input.as_bytes(), &Limits::default()).unwrap();
+    assert_eq!(parsed.declarations[0].role, Role::Assumption);
+    assert_eq!(
+        &input[parsed.declarations[0].role_bytes.clone()],
+        "assumption"
+    );
+    let result = parsed.encode(100, 100).unwrap();
+    let tasks: Vec<_> = result.obligations().unwrap().collect();
+    assert_eq!(tasks.len(), 2);
+    for task in &tasks {
+        let used: Vec<_> = task
+            .declarations()
+            .map(|d| (d.original.name.clone(), d.positive))
+            .collect();
+        assert!(used.contains(&("a".into(), true)), "{used:?}");
+        assert!(used.contains(&("h".into(), true)), "{used:?}");
+    }
+}
+
+#[test]
+fn the_word_assumption_elsewhere_is_an_ordinary_symbol() {
+    let input = "fof(a,axiom,assumption).fof(b,hypothesis,p(assumption)).";
+    let parsed = parse(input.as_bytes(), &Limits::default()).unwrap();
+    assert_eq!(parsed.declarations[0].role, Role::Axiom);
+    assert_eq!(parsed.declarations[1].role, Role::Hypothesis);
+    assert!(parse(b"cnf(a,assumption,p(X)).", &Limits::default()).is_ok());
 }

@@ -1,0 +1,1 @@
+fof(a,axiom,'p q'('A b')).fof(b,axiom,~'p q'('A b')).

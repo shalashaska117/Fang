@@ -23,7 +23,15 @@ impl Cmp {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderKind {
+    Kbo,
+    Lpo,
+}
+
 pub struct Order {
+    kind: OrderKind,
+    weights: Option<crate::weights::Weights>,
     /// Rank of each bank symbol; a higher rank is a greater symbol.
     rank: Vec<u32>,
 }
@@ -34,40 +42,14 @@ pub enum Precedence {
     Arity,
     /// Less frequent is greater, then greater arity, then the larger number.
     InverseFrequency,
-}
-
-/// Variable balance: whether every variable occurs in `s` at least as often as in `t`, and the converse.
-fn balance(bank: &Bank, s: TermId, t: TermId) -> (bool, bool) {
-    let mut left = Vec::new();
-    let mut right = Vec::new();
-    bank.collect_vars(s, &mut left);
-    bank.collect_vars(t, &mut right);
-    left.sort_unstable();
-    right.sort_unstable();
-    let (mut s_covers, mut t_covers) = (true, true);
-    let (mut i, mut j) = (0, 0);
-    while i < left.len() || j < right.len() {
-        let x = if i < left.len() { left[i] } else { u32::MAX };
-        let y = if j < right.len() { right[j] } else { u32::MAX };
-        let variable = x.min(y);
-        let mut in_s = 0;
-        while i < left.len() && left[i] == variable {
-            in_s += 1;
-            i += 1;
-        }
-        let mut in_t = 0;
-        while j < right.len() && right[j] == variable {
-            in_t += 1;
-            j += 1;
-        }
-        if in_s < in_t {
-            s_covers = false;
-        }
-        if in_t < in_s {
-            t_covers = false;
-        }
-    }
-    (s_covers, t_covers)
+    /// More frequent is greater, then greater arity and the larger number.
+    Frequency,
+    ReverseArity,
+    UnaryFirst,
+    UnaryFrequency,
+    ConstantMax,
+    ConstantMin,
+    ConstantFrequency,
 }
 
 impl Order {
@@ -85,18 +67,79 @@ impl Order {
             let arity = arities[symbol] as u64;
             let count = counts[symbol];
             match precedence {
-                Precedence::Arity => (predicate, arity, count, symbol as u64),
-                Precedence::InverseFrequency => (predicate, u64::MAX - count, arity, symbol as u64),
+                Precedence::Arity => (predicate, 0, arity, count, symbol as u64),
+                Precedence::InverseFrequency => {
+                    (predicate, 0, u64::MAX - count, arity, symbol as u64)
+                }
+                Precedence::Frequency => (predicate, 0, count, arity, symbol as u64),
+                Precedence::ReverseArity => (predicate, 0, u64::MAX - arity, count, symbol as u64),
+                Precedence::UnaryFirst => (
+                    predicate,
+                    u64::from(arity == 1),
+                    arity,
+                    count,
+                    symbol as u64,
+                ),
+                Precedence::UnaryFrequency => (
+                    predicate,
+                    u64::from(arity == 1),
+                    u64::MAX - count,
+                    arity,
+                    symbol as u64,
+                ),
+                Precedence::ConstantMax => (
+                    predicate,
+                    u64::from(arity == 0),
+                    arity,
+                    count,
+                    symbol as u64,
+                ),
+                Precedence::ConstantMin => (
+                    predicate,
+                    u64::from(arity != 0),
+                    arity,
+                    count,
+                    symbol as u64,
+                ),
+                Precedence::ConstantFrequency => (
+                    predicate,
+                    u64::from(arity != 0),
+                    u64::MAX - count,
+                    arity,
+                    symbol as u64,
+                ),
             }
         });
         let mut rank = vec![0; arities.len()];
         for (position, symbol) in symbols.into_iter().enumerate() {
             rank[symbol] = position as u32;
         }
-        Self { rank }
+        Self {
+            rank,
+            kind: OrderKind::Kbo,
+            weights: None,
+        }
+    }
+
+    pub fn with_weights(mut self, weights: Option<crate::weights::Weights>) -> Self {
+        self.weights = weights;
+        self
+    }
+
+    pub fn with_kind(mut self, kind: OrderKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub(crate) fn symbol_ranks(&self) -> &[u32] {
+        &self.rank
     }
 
     pub fn compare(&self, bank: &Bank, s: TermId, t: TermId) -> Cmp {
+        crate::work::count_order_steps(1);
+        if self.kind == OrderKind::Lpo {
+            return crate::lpo::compare(bank, s, t, &self.rank);
+        }
         if s == t {
             return Cmp::Equal;
         }
@@ -117,43 +160,56 @@ impl Order {
                 }
             }
             (Head::Sym(f), Head::Sym(g)) => {
-                let (s_covers, t_covers) = balance(bank, s, t);
-                let greater = if s_covers {
-                    Cmp::Greater
-                } else {
-                    Cmp::Incomparable
+                let (ws, wt) = match &self.weights {
+                    None => (u64::from(bank.weight(s)), u64::from(bank.weight(t))),
+                    Some(weights) => match weights.pair(bank, s, t) {
+                        Some(pair) => pair,
+                        None => return Cmp::Incomparable,
+                    },
                 };
-                let less = if t_covers {
-                    Cmp::Less
+                // The variable condition: on the large path it is computed first, as its traversal is bounded and
+                // may give up; on the small path, which neither counts work nor gives up, only the direction the
+                // comparison ends in is checked, once that direction is known.
+                let large = if crate::variable_balance::is_small(bank, s, t) {
+                    None
                 } else {
-                    Cmp::Incomparable
-                };
-                let (ws, wt) = (bank.weight(s), bank.weight(t));
-                if ws > wt {
-                    return greater;
-                }
-                if ws < wt {
-                    return less;
-                }
-                let (rf, rg) = (self.rank[f as usize], self.rank[g as usize]);
-                if rf > rg {
-                    return greater;
-                }
-                if rf < rg {
-                    return less;
-                }
-                let (xs, ys) = (bank.args(s), bank.args(t));
-                for index in 0..xs.len().min(ys.len()) {
-                    if xs[index] == ys[index] {
-                        continue;
+                    match crate::variable_balance::balance(bank, s, t) {
+                        Some(both) => Some(both),
+                        None => return Cmp::Incomparable,
                     }
-                    return match self.compare(bank, xs[index], ys[index]) {
-                        Cmp::Greater => greater,
-                        Cmp::Less => less,
-                        _ => Cmp::Incomparable,
-                    };
-                }
-                Cmp::Incomparable
+                };
+                let direction = if ws != wt {
+                    if ws > wt { Cmp::Greater } else { Cmp::Less }
+                } else {
+                    let (rf, rg) = (self.rank[f as usize], self.rank[g as usize]);
+                    if rf != rg {
+                        if rf > rg { Cmp::Greater } else { Cmp::Less }
+                    } else {
+                        let (xs, ys) = (bank.args(s), bank.args(t));
+                        let Some(index) =
+                            (0..xs.len().min(ys.len())).find(|&index| xs[index] != ys[index])
+                        else {
+                            return Cmp::Incomparable;
+                        };
+                        match self.compare(bank, xs[index], ys[index]) {
+                            Cmp::Greater => Cmp::Greater,
+                            Cmp::Less => Cmp::Less,
+                            _ => return Cmp::Incomparable,
+                        }
+                    }
+                };
+                let left_side = direction == Cmp::Greater;
+                let covers = match large {
+                    Some((s_covers, t_covers)) => {
+                        if left_side {
+                            s_covers
+                        } else {
+                            t_covers
+                        }
+                    }
+                    None => crate::variable_balance::small_covers(bank, s, t, left_side),
+                };
+                if covers { direction } else { Cmp::Incomparable }
             }
         }
     }

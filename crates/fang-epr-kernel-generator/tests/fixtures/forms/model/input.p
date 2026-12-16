@@ -1,0 +1,1 @@
+fof(a,axiom,(p(a)&~p(b))).fof(b,axiom,![X]:(q(X)|~p(X))).

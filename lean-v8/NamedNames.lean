@@ -29,6 +29,24 @@ def check (originalFunctions originalPredicates : List (String × Nat))
     .ok names
   else .error "export-error: symbol tables, arities or fresh names differ"
 
+/-- `check` with the two key-uniqueness tests made by `FangFastNodup.nodup`. -/
+def checkFast (originalFunctions originalPredicates : List (String × Nat))
+    (prepared : FangQuantifiedEqualityReplay.Prepared) (names : Body.Names) : Except String Body.Names :=
+  if QuantifiedTstp.Tables.isPrefix (Naming.symbols originalFunctions) names.functions &&
+      QuantifiedTstp.Tables.isPrefix (Naming.symbols originalPredicates) names.predicates &&
+      Naming.fresh (Naming.originalNames originalFunctions originalPredicates)
+        (names.functions.drop originalFunctions.length ++ names.predicates.drop originalPredicates.length) &&
+      decide (names.functions.map Frontend.Symbol.arity = prepared.functionArities.map some) &&
+      decide (names.predicates.map Frontend.Symbol.arity = prepared.predicateArities.map some) &&
+      FangFastNodup.nodup (Naming.keys names.functions) && FangFastNodup.nodup (Naming.keys names.predicates) then
+    .ok names
+  else .error "export-error: symbol tables, arities or fresh names differ"
+
+/-- Compiled code calls `checkFast` for `check`: equal on every argument, errors included. -/
+@[csimp] theorem check_eq_fast : @check = @checkFast := by
+  funext originalFunctions originalPredicates prepared names
+  simp only [check, checkFast, FangFastNodup.nodup_eq_decide]
+
 theorem check_spec {originalFunctions originalPredicates prepared names checked}
     (success : check originalFunctions originalPredicates prepared names = .ok checked) :
     Checked originalFunctions originalPredicates prepared checked := by

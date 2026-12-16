@@ -40,8 +40,10 @@ pub const INSTALLED: [&str; 9] = [
     "fang-signed-producer",
     "fang-signed-check",
 ];
-/// Built only when lean-v8 holds the bundle exporter or goal document gate, or when the kernel witness crate is staged.
-pub const OPTIONAL: [&str; 8] = [
+/// Built only when lean-v8 holds the bundle exporter or goal document gate, when the kernel witness crate is
+/// staged, or when the source maps list the EPR, infinite-model or completion producer and checker; the EPR
+/// exporter only with the EPR producer and checker.
+pub const OPTIONAL: [&str; 15] = [
     "fang-bundle-tstp",
     "fang-goal-tstp",
     "fang-model-tstp",
@@ -50,6 +52,33 @@ pub const OPTIONAL: [&str; 8] = [
     NAMED_GOAL_EXPORTER,
     SIGNED_SINGLE_PRODUCER,
     KERNEL_PRODUCER,
+    EPR_PRODUCER,
+    EPR_CHECKER,
+    EPR_EXPORTER,
+    INFINITE_PRODUCER,
+    INFINITE_CHECKER,
+    UEQ_PRODUCER,
+    UEQ_CHECKER,
+];
+/// The infinite-model step's producer and checker, installed together or not at all.
+pub const INFINITE_PRODUCER: &str = "fang-infinite-models";
+pub const INFINITE_CHECKER: &str = "fang-infinite-model-check";
+/// The unit-equality completion step's producer and checker, installed together or not at all.
+pub const UEQ_PRODUCER: &str = "fang-ueq-completion";
+pub const UEQ_CHECKER: &str = "fang-ueq-check";
+/// The EPR step's producer and checker, installed together or not at all, and its optional TSTP exporter.
+pub const EPR_PRODUCER: &str = "fang-epr-producer";
+pub const EPR_CHECKER: &str = "fang-epr-check";
+pub const EPR_EXPORTER: &str = "fang-epr-bundle-tstp";
+/// The version-9 split checkers and exporters, by installed name and Lean root. They install beside the version-8
+/// binaries, which keep their names and pins; the optional split capability pins all six binaries.
+pub const SPLIT: [(&str, &str); 6] = [
+    ("fang-split-check", "SplitExpandedNativeMain"),
+    ("fang-split-bundle-check", "SplitBundleNativeMain"),
+    ("fang-split-signed-check", "SplitSignedNativeV2Main"),
+    ("fang-split-v8-tstp", "SplitSingleTstpNativeMain"),
+    ("fang-split-bundle-tstp", "SplitBundleTstpNativeMain"),
+    ("fang-split-goal-tstp-v2", "SplitGoalTstpNativeMain"),
 ];
 pub const SIGNED_SINGLE_PRODUCER: &str = "fang-signed-single-producer";
 pub const KERNEL_PRODUCER: &str = "fang-kernel-producer";
@@ -70,9 +99,9 @@ pub const LAUNCHER_PACKAGE: &str = "fang-launcher";
 pub const LAUNCHER_BINARY: &str = "fang-launcher";
 pub const KERNEL_PACKAGE: &str = "fang-v8-kernel";
 pub const KERNEL_CRATE: &str = "crates/v8-kernel";
-const SCOPE: &str = "Version-8 command built from the repository alone: Rust producers, compiled Lean checkers and SZS status \
-on the single-file, bundle and signed paths, and TSTP output on the single-file path. Kernel replay is not installed; \
---check kernel is refused before the input is read.";
+const SCOPE: &str = "Version-8 command built from the repository alone: Rust producers, compiled Lean checkers, \
+SZS statuses and supported TSTP proof or finite-model output. The capability records the installed exporters \
+and kernel replay components; runtime input, checking-mode and resource restrictions still apply.";
 const ENVIRONMENT_KEYS: [&str; 7] = [
     "PATH",
     "HOME",
@@ -85,6 +114,8 @@ const ENVIRONMENT_KEYS: [&str; 7] = [
 const HOUR: Duration = Duration::from_secs(3600);
 
 pub struct Options {
+    pub epr_kernel: Option<PathBuf>,
+    pub epr_kernel_sha256: Option<String>,
     pub root: PathBuf,
     pub out: PathBuf,
     pub cargo: String,
@@ -95,6 +126,33 @@ pub struct Options {
     pub aeneas_checkout: Option<PathBuf>,
     pub lean_work: Option<PathBuf>,
     pub older: Option<PathBuf>,
+}
+
+/// Import only an explicitly pinned, protected and independently reviewed runtime description.
+pub fn epr_kernel_section(path: &Path, expected: &str) -> Result<Value> {
+    fang_epr_runtime::protected::file(path).map_err(Error::Value)?;
+    require(
+        fs::metadata(path).at(path)?.len() <= 64 * 1024,
+        "EPR installation description exceeds 64 KiB",
+    )?;
+    require(
+        fang_hash::parse_hex32(expected).is_some(),
+        "Invalid EPR installation description pin",
+    )?;
+    let bytes = fs::read(path).at(path)?;
+    require(
+        fang_hash::sha256_hex(&bytes) == expected,
+        "EPR installation description changed",
+    )?;
+    let value = fang_json::parse(&bytes, &fang_json::ParseLimits::default())
+        .map_err(|e| Error::Value(e.to_string()))?;
+    let section = value
+        .as_object()
+        .ok_or_else(|| Error::Value("EPR installation description is not an object".into()))?;
+    let records =
+        fang_launcher::v8::epr_kernel::installation_records(section).map_err(Error::Value)?;
+    fang_epr_runtime::installation::admit(&records).map_err(Error::Value)?;
+    Ok(value)
 }
 
 /// `shlex.quote`.
@@ -181,6 +239,41 @@ fn checked_binaries(bin: &Path, receipt: &Value, names: &[&str]) -> Result<BTree
     Ok(pins)
 }
 
+/// The producers the launcher runs in process under --casc (`fang_launcher::v8::inproc`), by installed name: the
+/// package and binary each must be built from, so that the launcher's code is the installed producer's code.
+const IN_PROCESS: [(&str, &str, &str); 8] = [
+    (
+        "fang-signed-producer",
+        "fang-saturation",
+        "fang-v3-cited-bundle-final",
+    ),
+    (
+        SIGNED_SINGLE_PRODUCER,
+        "fang-saturation",
+        "fang-v3-signed-named",
+    ),
+    ("fang-v8-engine", "fang-saturation", "fang-v3-single-named"),
+    ("fang-bundle-producer", "fang-saturation", "fang-v3-bundle"),
+    ("fang-model-find", "fang-models", "fang-model-find"),
+    (EPR_PRODUCER, "fang-epr-producer", "fang-epr-producer"),
+    (
+        INFINITE_PRODUCER,
+        "fang-infinite-models",
+        "fang-infinite-models",
+    ),
+    (UEQ_PRODUCER, "fang-ueq-completion", "fang-ueq-completion"),
+];
+
+/// Whether every installed producer of `IN_PROCESS` was built from the package and binary the launcher carries.
+fn in_process_producers(produced: &Object) -> bool {
+    IN_PROCESS.iter().all(|(name, package, binary)| {
+        produced.get(name).is_none_or(|entry| {
+            entry.get("package").and_then(Value::as_str) == Some(*package)
+                && entry.get("binary").and_then(Value::as_str) == Some(*binary)
+        })
+    })
+}
+
 /// The optional single-file route selects the named and cited protocols together.
 fn final_signed_routes(produced: &Object, executables: &Object) -> Result<bool> {
     let binary = |name: &str, expected: &str| {
@@ -205,14 +298,44 @@ fn final_signed_routes(produced: &Object, executables: &Object) -> Result<bool> 
                     .count()
                     == 1
                 && checker.is_some_and(|entry| {
-                    entry.get("root").and_then(Value::as_str) == Some("SignedBundleNativeV6Main")
-                        && entry.get("installed_as").and_then(Value::as_str)
-                            == Some("fang-signed-check")
+                    matches!(
+                        entry.get("root").and_then(Value::as_str),
+                        Some("SignedBundleNativeV6Main" | "AssumptionSignedNativeMain")
+                    ) && entry.get("installed_as").and_then(Value::as_str)
+                        == Some("fang-signed-check")
                 }),
-            "Named signed routing requires both final producers and the role-v6 checker",
+            "Named signed routing requires both final producers and a supported signed checker",
         )?;
     }
     Ok(named)
+}
+
+/// The split checkers install all together or not at all, each once and from its own root.
+fn split_checkers(executables: &Object) -> Result<bool> {
+    let mut found: Vec<(&str, &str)> = executables
+        .values()
+        .filter_map(|entry| {
+            let name = entry.get("installed_as").and_then(Value::as_str)?;
+            SPLIT.iter().any(|(split, _)| *split == name).then(|| {
+                let root = entry
+                    .get("root")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                (name, root)
+            })
+        })
+        .collect();
+    if found.is_empty() {
+        return Ok(false);
+    }
+    found.sort_unstable();
+    let mut expected = SPLIT.to_vec();
+    expected.sort_unstable();
+    require(
+        found == expected,
+        "Split checkers must be installed together, each once and from its own root",
+    )?;
+    Ok(true)
 }
 
 fn named_engine_route(produced: &Object, kernel_installed: bool) -> Result<bool> {
@@ -234,6 +357,59 @@ fn named_engine_route(produced: &Object, kernel_installed: bool) -> Result<bool>
         "Named engine with kernel replay requires a separate unnamed producer",
     )?;
     Ok(named)
+}
+
+/// The capability's `epr` section from the pinned records of the EPR producer and checker, both or neither, and
+/// of the EPR exporter, which needs both.
+fn epr_section(
+    producer: Option<Value>,
+    checker: Option<Value>,
+    exporter: Option<Value>,
+) -> Result<Option<Value>> {
+    match (producer, checker, exporter) {
+        (Some(producer), Some(checker), exporter) => {
+            let mut fields = vec![("producer", producer), ("checker", checker)];
+            if let Some(exporter) = exporter {
+                fields.push(("exporter", exporter));
+            }
+            Ok(Some(object(fields)))
+        }
+        (None, None, None) => Ok(None),
+        (None, None, Some(_)) => Err(Error::Value(
+            "The EPR exporter needs the EPR producer and checker".to_string(),
+        )),
+        _ => Err(Error::Value(
+            "The EPR step needs both its producer and its checker".to_string(),
+        )),
+    }
+}
+
+/// The capability's `infinite_model` section from the pinned producer and checker records: both or neither.
+fn infinite_section(producer: Option<Value>, checker: Option<Value>) -> Result<Option<Value>> {
+    match (producer, checker) {
+        (Some(producer), Some(checker)) => Ok(Some(object(vec![
+            ("producer", producer),
+            ("checker", checker),
+        ]))),
+        (None, None) => Ok(None),
+        _ => Err(Error::Value(
+            "Infinite models need both the producer and the checker".into(),
+        )),
+    }
+}
+
+/// The capability's `ueq_completion` section from the pinned producer and checker records: both or neither.
+fn ueq_section(producer: Option<Value>, checker: Option<Value>) -> Result<Option<Value>> {
+    match (producer, checker) {
+        (Some(producer), Some(checker)) => Ok(Some(object(vec![
+            ("producer", producer),
+            ("checker", checker),
+        ]))),
+        (None, None) => Ok(None),
+        _ => Err(Error::Value(
+            "Completion needs both the producer and the checker".into(),
+        )),
+    }
 }
 
 fn text_field(value: &Value, key: &str) -> Result<String> {
@@ -291,6 +467,17 @@ fn case_sensitive(output: &Path) -> Result<String> {
 }
 
 pub fn main(options: &Options, worker: Option<&Worker>) -> Result<i32> {
+    match (&options.epr_kernel, &options.epr_kernel_sha256) {
+        (Some(path), Some(pin)) => {
+            epr_kernel_section(path, pin)?;
+        }
+        (None, None) => {}
+        _ => {
+            return Err(Error::Value(
+                "EPR kernel description and pin must be supplied together".into(),
+            ));
+        }
+    }
     require(
         cfg!(target_os = "linux"),
         "Installation requires Linux or WSL",
@@ -709,6 +896,7 @@ fn install(
         .cloned()
         .unwrap_or_default();
     let final_signed = final_signed_routes(&produced, &executables)?;
+    let split = split_checkers(&executables)?;
     let named_engine = named_engine_route(&produced, kernel.is_some())?;
     for (exe, entry) in executables.iter() {
         let reported = lean_report
@@ -726,7 +914,7 @@ fn install(
     let required: BTreeSet<&str> = built
         .keys()
         .map(String::as_str)
-        .filter(|name| !OPTIONAL.contains(name))
+        .filter(|name| !OPTIONAL.contains(name) && !SPLIT.iter().any(|(split, _)| split == name))
         .collect();
     require(
         required == INSTALLED.into_iter().collect::<BTreeSet<_>>(),
@@ -831,6 +1019,9 @@ fn install(
         )?;
         tstp.set("goal_exporter", pinned(NAMED_GOAL_EXPORTER)?);
         tstp.set("inputs_exporter", pinned(NAMED_GOAL_EXPORTER)?);
+        if cited_export_modes(&usage) {
+            tstp.set("cited_exporter", pinned(NAMED_GOAL_EXPORTER)?);
+        }
     } else if built.contains_key("fang-goal-tstp") {
         tstp.set("goal_exporter", pinned("fang-goal-tstp")?);
     }
@@ -871,6 +1062,28 @@ fn install(
     if built.contains_key("fang-model-tstp") {
         model.set("exporter", pinned("fang-model-tstp")?);
     }
+    let pinned_if = |name: &str| -> Result<Option<Value>> {
+        built.contains_key(name).then(|| pinned(name)).transpose()
+    };
+    let epr = epr_section(
+        pinned_if(EPR_PRODUCER)?,
+        pinned_if(EPR_CHECKER)?,
+        pinned_if(EPR_EXPORTER)?,
+    )?;
+    let infinite = infinite_section(pinned_if(INFINITE_PRODUCER)?, pinned_if(INFINITE_CHECKER)?)?;
+    let ueq = ueq_section(pinned_if(UEQ_PRODUCER)?, pinned_if(UEQ_CHECKER)?)?;
+    let split_section = if split {
+        Some(object(vec![
+            ("checker", pinned("fang-split-check")?),
+            ("bundle_checker", pinned("fang-split-bundle-check")?),
+            ("signed_checker", pinned("fang-split-signed-check")?),
+            ("exporter", pinned("fang-split-v8-tstp")?),
+            ("bundle_exporter", pinned("fang-split-bundle-tstp")?),
+            ("goal_exporter", pinned("fang-split-goal-tstp-v2")?),
+        ]))
+    } else {
+        None
+    };
     let mut binaries_sha256 = Object::new();
     let mut listed: Vec<PathBuf> = fs::read_dir(&binaries)
         .at(&binaries)?
@@ -891,6 +1104,18 @@ fn install(
         manifest.set("signed", signed.clone());
         manifest.set("tstp", Value::Object(tstp.clone()));
         manifest.set("model", Value::Object(model.clone()));
+        if let Some(epr) = &epr {
+            manifest.set("epr", epr.clone());
+        }
+        if let Some(infinite) = &infinite {
+            manifest.set("infinite_model", infinite.clone());
+        }
+        if let Some(ueq) = &ueq {
+            manifest.set("ueq_completion", ueq.clone());
+        }
+        if let Some(section) = &split_section {
+            manifest.set("split", section.clone());
+        }
         manifest.set("status", "built-and-checked");
         manifest.set("completed_utc", utc_now());
         manifest.set("binaries_sha256", Value::Object(binaries_sha256));
@@ -946,9 +1171,49 @@ fn install(
     if named_engine {
         config.set("engine_preparation", "named");
     }
+    // The signed producers built here take the first call (listing, EPR classification and first search in one
+    // process).
+    if matches!(config.get("signed"), Some(Value::Object(_))) {
+        config.set("first_call", capability::FIRST_CALL);
+    }
+    // The launcher carries the installed producers' code for the single-process --casc when they were built from it.
+    if in_process_producers(&produced) {
+        config.set(
+            "casc_in_process",
+            fang_launcher::v8::inproc::CASC_IN_PROCESS,
+        );
+    }
+    if let Some(epr) = epr {
+        config.set("epr", epr);
+    }
+    if let Some(infinite) = infinite {
+        config.set("infinite_model", infinite);
+    }
+    if let Some(ueq) = ueq {
+        config.set("ueq_completion", ueq);
+    }
+    if let Some(split) = split_section {
+        config.set("split", split);
+    }
+    match (&options.epr_kernel, &options.epr_kernel_sha256) {
+        (Some(path), Some(pin)) => {
+            config.set("epr_kernel", epr_kernel_section(path, pin)?);
+        }
+        (None, None) => {}
+        _ => {
+            return Err(Error::Value(
+                "EPR kernel description and pin must be supplied together".into(),
+            ));
+        }
+    }
     capability::check_fields(&config).map_err(Error::Value)?;
     let capability_path = output.join("v8-capability.json");
     create_json(&capability_path, &Value::Object(config))?;
+    // Hash every pinned file once more and write the identity record runs verify against.
+    let installed = fang_launcher::capability::Capability::load(&capability_path)
+        .map_err(|fault| Error::Value(fault.python_str()))?;
+    fang_launcher::v8::identity::refresh(&installed)
+        .map_err(|fault| Error::Value(fault.python_str()))?;
     require(
         installer_record()? == installer,
         "Build installer executable changed",
@@ -1174,9 +1439,87 @@ fn older_profiles(
     Ok((cnf, object(vec![("capability", record(&fof_path)?)])))
 }
 
+fn cited_export_modes(usage: &str) -> bool {
+    let words: Vec<_> = usage.split([' ', '|', '(', ')']).collect();
+    words.contains(&"--bundle-goal") && words.contains(&"--bundle-inputs")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cited_export_requires_both_exact_usage_modes() {
+        assert!(cited_export_modes(
+            "usage: tool --bundle-goal GOAL CERTIFICATE | --bundle-inputs CERTIFICATE"
+        ));
+        for usage in [
+            "usage: tool --inputs INPUT CERTIFICATE FILE",
+            "usage: tool --bundle-goal GOAL CERTIFICATE",
+            "usage: tool --bundle-inputs CERTIFICATE",
+            "usage: tool --bundle-goal-old GOAL | --bundle-inputs CERTIFICATE",
+            "usage: tool --bundle-goal GOAL | --bundle-inputs-old CERTIFICATE",
+        ] {
+            assert!(!cited_export_modes(usage), "{usage}");
+        }
+    }
+
+    #[test]
+    fn epr_step_installs_both_binaries_or_neither() {
+        let pin = |name: &str| Some(Value::from(name));
+        let section = epr_section(pin("producer"), pin("checker"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(section.get("producer"), Some(&Value::from("producer")));
+        assert_eq!(section.get("checker"), Some(&Value::from("checker")));
+        assert!(section.get("exporter").is_none());
+        assert!(epr_section(None, None, None).unwrap().is_none());
+        assert!(epr_section(pin("producer"), None, None).is_err());
+        assert!(epr_section(None, pin("checker"), None).is_err());
+        assert!(OPTIONAL.contains(&EPR_PRODUCER) && OPTIONAL.contains(&EPR_CHECKER));
+    }
+
+    #[test]
+    fn infinite_step_installs_both_binaries_or_neither() {
+        let pin = |name: &str| Some(Value::from(name));
+        let section = infinite_section(pin("producer"), pin("checker"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(section.get("producer"), Some(&Value::from("producer")));
+        assert_eq!(section.get("checker"), Some(&Value::from("checker")));
+        assert!(infinite_section(None, None).unwrap().is_none());
+        assert!(infinite_section(pin("producer"), None).is_err());
+        assert!(infinite_section(None, pin("checker")).is_err());
+        assert!(OPTIONAL.contains(&INFINITE_PRODUCER) && OPTIONAL.contains(&INFINITE_CHECKER));
+        let section = ueq_section(pin("producer"), pin("checker"))
+            .unwrap()
+            .unwrap();
+        assert!(section.get("producer").is_some() && section.get("checker").is_some());
+        assert!(ueq_section(None, None).unwrap().is_none());
+        assert!(ueq_section(pin("producer"), None).is_err());
+        assert!(ueq_section(None, pin("checker")).is_err());
+        assert!(OPTIONAL.contains(&UEQ_PRODUCER) && OPTIONAL.contains(&UEQ_CHECKER));
+    }
+
+    #[test]
+    fn epr_exporter_installs_only_with_the_epr_step() {
+        let pin = |name: &str| Some(Value::from(name));
+        let section = epr_section(pin("producer"), pin("checker"), pin("exporter"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(section.get("exporter"), Some(&Value::from("exporter")));
+        let keys: Vec<&str> = section
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, _)| key)
+            .collect();
+        assert_eq!(keys, ["producer", "checker", "exporter"]);
+        assert!(epr_section(None, None, pin("exporter")).is_err());
+        assert!(epr_section(pin("producer"), None, pin("exporter")).is_err());
+        assert!(epr_section(None, pin("checker"), pin("exporter")).is_err());
+        assert!(OPTIONAL.contains(&EPR_EXPORTER));
+    }
 
     #[test]
     fn named_engine_requires_an_unnamed_kernel_producer() {
@@ -1199,44 +1542,149 @@ mod tests {
 
     #[test]
     fn final_signed_protocols_must_be_installed_together() {
-        let mut produced = Object::new();
-        let mut executables = Object::new();
-        assert!(!final_signed_routes(&produced, &executables).unwrap());
-        let producer = |name: &str| {
-            object(vec![
-                ("package", "fang-saturation".into()),
-                ("binary", name.into()),
-            ])
-        };
-        let checker = object(vec![
-            ("root", "SignedBundleNativeV6Main".into()),
-            ("installed_as", "fang-signed-check".into()),
-        ]);
-        for mask in 1..8 {
-            produced = Object::new();
-            executables = Object::new();
-            if mask & 1 != 0 {
-                produced.set(SIGNED_SINGLE_PRODUCER, producer("fang-v3-signed-named"));
-            }
-            if mask & 2 != 0 {
-                produced.set(
-                    "fang-signed-producer",
-                    producer("fang-v3-cited-bundle-final"),
+        for root in ["SignedBundleNativeV6Main", "AssumptionSignedNativeMain"] {
+            let mut produced = Object::new();
+            let mut executables = Object::new();
+            assert!(!final_signed_routes(&produced, &executables).unwrap());
+            let producer = |name: &str| {
+                object(vec![
+                    ("package", "fang-saturation".into()),
+                    ("binary", name.into()),
+                ])
+            };
+            let checker = object(vec![
+                ("root", root.into()),
+                ("installed_as", "fang-signed-check".into()),
+            ]);
+            for mask in 1..8 {
+                produced = Object::new();
+                executables = Object::new();
+                if mask & 1 != 0 {
+                    produced.set(SIGNED_SINGLE_PRODUCER, producer("fang-v3-signed-named"));
+                }
+                if mask & 2 != 0 {
+                    produced.set(
+                        "fang-signed-producer",
+                        producer("fang-v3-cited-bundle-final"),
+                    );
+                }
+                if mask & 4 != 0 {
+                    executables.set("fang-signed-bundle-native-v6", checker.clone());
+                }
+                assert_eq!(
+                    final_signed_routes(&produced, &executables).is_ok(),
+                    mask == 7
                 );
             }
-            if mask & 4 != 0 {
-                executables.set("fang-signed-bundle-native-v6", checker.clone());
+            produced.set(SIGNED_SINGLE_PRODUCER, producer("fang-v3-signed-bundle"));
+            assert!(final_signed_routes(&produced, &executables).is_err());
+            produced.set(SIGNED_SINGLE_PRODUCER, producer("fang-v3-signed-named"));
+            executables.set("legacy-checker", checker);
+            assert!(final_signed_routes(&produced, &executables).is_err());
+        }
+    }
+
+    #[test]
+    fn final_signed_rejects_unknown_roots_aliases_and_producers() {
+        let producer = |package: &str, binary: &str| {
+            object(vec![("package", package.into()), ("binary", binary.into())])
+        };
+        let checker = |root: &str, alias: &str| {
+            object(vec![("root", root.into()), ("installed_as", alias.into())])
+        };
+        let mut produced = Object::new();
+        produced.set(
+            SIGNED_SINGLE_PRODUCER,
+            producer("fang-saturation", "fang-v3-signed-named"),
+        );
+        produced.set(
+            "fang-signed-producer",
+            producer("fang-saturation", "fang-v3-cited-bundle-final"),
+        );
+        for root in ["SignedBundleNativeV6Main", "AssumptionSignedNativeMain"] {
+            let mut executables = Object::new();
+            executables.set(
+                "fang-signed-bundle-native-v6",
+                checker(root, "fang-signed-check"),
+            );
+            assert!(final_signed_routes(&produced, &executables).unwrap());
+            for alias in ["", "fang-split-signed-check", "fang-signed-check-unknown"] {
+                executables.set("fang-signed-bundle-native-v6", checker(root, alias));
+                assert!(final_signed_routes(&produced, &executables).is_err());
             }
+            executables = Object::new();
+            executables.set("other-key", checker(root, "fang-signed-check"));
+            assert!(final_signed_routes(&produced, &executables).is_err());
+            executables.set(
+                "fang-signed-bundle-native-v6",
+                checker(root, "fang-signed-check"),
+            );
+            assert!(final_signed_routes(&produced, &executables).is_err());
+        }
+        let mut executables = Object::new();
+        for root in [
+            "",
+            "UnknownMain",
+            "SplitSignedNativeV2Main",
+            "AssumptionSignedNativeMainExtra",
+        ] {
+            executables.set(
+                "fang-signed-bundle-native-v6",
+                checker(root, "fang-signed-check"),
+            );
+            assert!(final_signed_routes(&produced, &executables).is_err());
+        }
+        executables.set(
+            "fang-signed-bundle-native-v6",
+            object(vec![("installed_as", "fang-signed-check".into())]),
+        );
+        assert!(final_signed_routes(&produced, &executables).is_err());
+        executables.set(
+            "fang-signed-bundle-native-v6",
+            checker("AssumptionSignedNativeMain", "fang-signed-check"),
+        );
+        for (key, binary) in [
+            (SIGNED_SINGLE_PRODUCER, "fang-v3-signed-named"),
+            ("fang-signed-producer", "fang-v3-cited-bundle-final"),
+        ] {
+            for (package, actual) in [
+                ("unknown-package", binary),
+                ("fang-saturation", "unknown-binary"),
+            ] {
+                let mut changed = produced.clone();
+                changed.set(key, producer(package, actual));
+                assert!(final_signed_routes(&changed, &executables).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn split_checkers_install_together_from_their_roots() {
+        let entry = |installed: &str, root: &str| {
+            object(vec![
+                ("installed_as", installed.into()),
+                ("root", root.into()),
+            ])
+        };
+        let mut executables = Object::new();
+        executables.set(
+            "fang-signed-bundle-native-v6",
+            entry("fang-signed-check", "SignedBundleNativeV6Main"),
+        );
+        assert!(!split_checkers(&executables).unwrap());
+        for (index, (name, root)) in SPLIT.iter().enumerate() {
+            executables.set(format!("split-{index}"), entry(name, root));
             assert_eq!(
-                final_signed_routes(&produced, &executables).is_ok(),
-                mask == 7
+                split_checkers(&executables).is_ok(),
+                index + 1 == SPLIT.len()
             );
         }
-        produced.set(SIGNED_SINGLE_PRODUCER, producer("fang-v3-signed-bundle"));
-        assert!(final_signed_routes(&produced, &executables).is_err());
-        produced.set(SIGNED_SINGLE_PRODUCER, producer("fang-v3-signed-named"));
-        executables.set("legacy-checker", checker);
-        assert!(final_signed_routes(&produced, &executables).is_err());
+        assert!(split_checkers(&executables).unwrap());
+        executables.set("split-0", entry(SPLIT[0].0, "ExpandedNamedNativeMain"));
+        assert!(split_checkers(&executables).is_err());
+        executables.set("split-0", entry(SPLIT[0].0, SPLIT[0].1));
+        executables.set("duplicate", entry(SPLIT[1].0, SPLIT[1].1));
+        assert!(split_checkers(&executables).is_err());
     }
 
     #[test]

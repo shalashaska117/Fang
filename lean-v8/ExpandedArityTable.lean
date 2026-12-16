@@ -17,6 +17,44 @@ def collect (table : Table) : List Symbol → Table
 
 def id (table : Table) (symbol : Symbol) : Nat := table.idxOf symbol
 
+/-- `collect` with a hash set of the table's symbols: appends the symbols of
+    `occurrences` that are not in `seen`, in order. -/
+def collectOnto (seen : Std.HashSet Symbol) (table : Array Symbol) : List Symbol → Array Symbol
+  | [] => table
+  | head :: tail =>
+    if seen.contains head then collectOnto seen table tail
+    else collectOnto (seen.insert head) (table.push head) tail
+
+def collectFast (table : Table) (occurrences : List Symbol) : Table :=
+  (collectOnto (Std.HashSet.ofList table) table.toArray occurrences).toList
+
+theorem collectOnto_eq : ∀ (occurrences : List Symbol) (seen : Std.HashSet Symbol) (table : Array Symbol),
+    (∀ symbol, seen.contains symbol = true ↔ symbol ∈ table.toList) →
+      (collectOnto seen table occurrences).toList = collect table.toList occurrences
+  | [], _, _, _ => rfl
+  | head :: tail, seen, table, same => by
+    by_cases present : head ∈ table.toList
+    · have found : seen.contains head = true := (same head).mpr present
+      simp only [collectOnto, found, ↓reduceIte, collect, reserve, present]
+      exact collectOnto_eq tail seen table same
+    · have missing : seen.contains head = false := by
+        cases value : seen.contains head
+        · rfl
+        · exact absurd ((same head).mp value) present
+      simp only [collectOnto, missing, Bool.false_eq_true, ↓reduceIte, collect, reserve, present]
+      rw [← Array.toList_push]
+      apply collectOnto_eq tail
+      intro symbol
+      rw [Std.HashSet.contains_insert, Array.toList_push, List.mem_append, List.mem_singleton,
+        Bool.or_eq_true, beq_iff_eq, same symbol]
+      exact ⟨fun h => h.elim (fun e => Or.inr e.symm) Or.inl, fun h => h.elim Or.inr (fun e => Or.inl e.symm)⟩
+
+/-- Compiled code calls `collectFast` for `collect`: the results are equal for every table and occurrence list. -/
+@[csimp] theorem collect_eq_fast : @collect = @collectFast := by
+  funext table occurrences
+  unfold collectFast
+  rw [collectOnto_eq occurrences _ table.toArray (by simp [Std.HashSet.contains_ofList])]
+
 theorem reserve_existing {table : Table} {symbol : Symbol} (member : symbol ∈ table) :
     reserve table symbol = (table.idxOf symbol, table) := by simp [reserve, member]
 

@@ -1,7 +1,8 @@
 // Copyright (c) 2026 Pietro Pellegrino. BSD 3-Clause license.
 //! A small CDCL solver: two watched literals, first-UIP learning with local minimization, VSIDS on a binary heap,
-//! phase saving, Luby restarts and activity-based reduction of learned clauses. Deterministic. Its answers are
-//! candidates: a satisfying assignment becomes a model only after the Lean checker accepts it.
+//! phase saving with target phases, Luby restarts that keep the part of the trail they would rebuild, and
+//! activity-based reduction of learned clauses. Deterministic. Its answers are candidates: a satisfying assignment
+//! becomes a model only after the Lean checker accepts it.
 
 use std::time::Instant;
 
@@ -74,6 +75,12 @@ pub struct Solver {
     pub propagations: u64,
     /// Stored literals above which the solver stops with `Stopped`.
     pub literal_budget: usize,
+    failed: Vec<Lit>,
+    /// Target phases: 1, -1 or unassigned per variable, taken from the longest conflict-free trail since the last
+    /// restart (`update_target`); a decision takes its target phase before its saved phase.
+    target: Vec<i8>,
+    /// The trail length the target phases were taken from.
+    target_size: usize,
 }
 
 impl Solver {
@@ -101,6 +108,9 @@ impl Solver {
             decisions: 0,
             propagations: 0,
             literal_budget: usize::MAX,
+            failed: Vec::new(),
+            target: vec![UNASSIGNED; variables],
+            target_size: 0,
         };
         for index in 0..variables as u32 {
             solver.heap_insert(index);
@@ -264,11 +274,13 @@ impl Solver {
         index
     }
 
-    /// Add a clause at decision level 0. Returns false once the formula is known unsatisfiable.
+    /// Add a clause at decision level 0 (after a satisfying answer, the assignment is dropped first). Returns false
+    /// once the formula is known unsatisfiable.
     pub fn add_clause(&mut self, input: &[Lit]) -> bool {
         if self.inconsistent {
             return false;
         }
+        self.backtrack(0);
         let mut literals: Vec<Lit> = input.to_vec();
         literals.sort_unstable();
         literals.dedup();
@@ -317,15 +329,15 @@ impl Solver {
             while index < watchers.len() {
                 let watch = watchers[index];
                 index += 1;
-                if self.headers[watch.clause as usize].deleted {
-                    continue;
-                }
                 if self.literal_value(watch.blocker) == 1 {
                     watchers[keep] = watch;
                     keep += 1;
                     continue;
                 }
                 let header = self.headers[watch.clause as usize];
+                if header.deleted {
+                    continue;
+                }
                 let start = header.start as usize;
                 if self.arena[start] == false_literal {
                     self.arena.swap(start, start + 1);
@@ -396,8 +408,9 @@ impl Solver {
             if self.headers[conflict as usize].learnt {
                 self.bump_clause(conflict);
             }
-            let literals: Vec<Lit> = self.clause_literals(conflict).to_vec();
-            for &other in &literals {
+            let header = self.headers[conflict as usize];
+            for offset in header.start as usize..(header.start + header.length) as usize {
+                let other = self.arena[offset];
                 if Some(other) == literal {
                     continue;
                 }
@@ -481,6 +494,49 @@ impl Solver {
         self.limits.truncate(level as usize);
     }
 
+    /// Save the values of the trail before the conflict level as the target phases when that conflict-free prefix is
+    /// the longest since the last restart (Biere and Fleury, "Chasing Target Phases", POS 2020).
+    fn update_target(&mut self) {
+        let level = self.decision_level() as usize;
+        let consistent = self.limits[level - 1];
+        if consistent <= self.target_size {
+            return;
+        }
+        self.target_size = consistent;
+        for position in 0..consistent {
+            let literal = self.trail[position];
+            self.target[variable(literal)] = if literal & 1 == 0 { 1 } else { -1 };
+        }
+    }
+
+    /// The level a restart keeps: every decision above the assumptions whose variable is more active than the next
+    /// decision variable would be decided again in the same order, so the trail up to it is kept (van der Tak, Ramos
+    /// and Heule, "Reusing the Assignment Trail in CDCL Solvers", JSAT 2011).
+    fn reuse_level(&mut self, assumptions: usize) -> u32 {
+        let mut level = assumptions as u32;
+        if self.decision_level() <= level {
+            return self.decision_level();
+        }
+        while let Some(&top) = self.heap.first() {
+            if self.value[top as usize] == UNASSIGNED {
+                break;
+            }
+            self.heap_pop();
+        }
+        let Some(&next) = self.heap.first() else {
+            return assumptions as u32;
+        };
+        let bar = self.activity[next as usize];
+        while level < self.decision_level() {
+            let decision = self.trail[self.limits[level as usize]];
+            if self.activity[variable(decision)] < bar {
+                break;
+            }
+            level += 1;
+        }
+        level
+    }
+
     fn locked(&self, clause: u32) -> bool {
         let first = self.clause_literals(clause)[0];
         let index = variable(first);
@@ -555,6 +611,79 @@ impl Solver {
     /// As `solve`, and also stop after `conflict_limit` more conflicts. A stopped search can be resumed; learned
     /// clauses stay.
     pub fn solve_limited(&mut self, deadline: Instant, conflict_limit: u64) -> Outcome {
+        self.solve_assuming(&[], deadline, conflict_limit)
+    }
+
+    /// The assumptions of the last `Unsatisfiable` answer of `solve_assuming` that its final conflict used; empty
+    /// when the clauses are unsatisfiable without any assumption.
+    pub fn failed(&self) -> &[Lit] {
+        &self.failed
+    }
+
+    /// Add `count` fresh variables and return the first; earlier variables, clauses and learned clauses stay.
+    pub fn add_variables(&mut self, count: usize) -> u32 {
+        self.backtrack(0);
+        let first = self.value.len();
+        let total = first + count;
+        self.watches.resize(2 * total, Vec::new());
+        self.value.resize(total, UNASSIGNED);
+        self.level.resize(total, 0);
+        self.reason.resize(total, NO_REASON);
+        self.phase.resize(total, false);
+        self.target.resize(total, UNASSIGNED);
+        self.activity.resize(total, 0.0);
+        self.position.resize(total, u32::MAX);
+        self.seen.resize(total, false);
+        for index in first..total {
+            self.heap_insert(index as u32);
+        }
+        first as u32
+    }
+
+    /// The assumptions that imply `literal`, which is true and the negation of an assumption (MiniSat's
+    /// `analyzeFinal`): walk the trail down from the top, expanding every marked implied literal by its reason.
+    /// Decisions below the assumption count are assumptions, so every unexpanded marked decision is one.
+    fn analyze_final(&mut self, literal: Lit) -> Vec<Lit> {
+        let mut output = vec![negate(literal)];
+        if self.decision_level() == 0 || self.level[variable(literal)] == 0 {
+            return output;
+        }
+        self.seen[variable(literal)] = true;
+        let start = self.limits[0];
+        for position in (start..self.trail.len()).rev() {
+            let current = self.trail[position];
+            let index = variable(current);
+            if !self.seen[index] {
+                continue;
+            }
+            let reason = self.reason[index];
+            if reason == NO_REASON {
+                output.push(current);
+            } else {
+                let header = self.headers[reason as usize];
+                for offset in 0..header.length as usize {
+                    let other = variable(self.arena[header.start as usize + offset]);
+                    if other != index && self.level[other] > 0 {
+                        self.seen[other] = true;
+                    }
+                }
+            }
+            self.seen[index] = false;
+        }
+        self.seen[variable(literal)] = false;
+        output
+    }
+
+    /// As `solve_limited`, with the assumptions decided first, in order. On `Unsatisfiable`, `failed` gives the
+    /// assumptions the refutation used. Every answer except `Satisfiable` returns at decision level 0.
+    pub fn solve_assuming(
+        &mut self,
+        assumptions: &[Lit],
+        deadline: Instant,
+        conflict_limit: u64,
+    ) -> Outcome {
+        self.failed.clear();
+        self.backtrack(0);
         let stop_at = self.conflicts.saturating_add(conflict_limit);
         if self.inconsistent {
             return Outcome::Unsatisfiable;
@@ -577,6 +706,7 @@ impl Solver {
                         self.inconsistent = true;
                         return Outcome::Unsatisfiable;
                     }
+                    self.update_target();
                     let (learnt, level) = self.analyze(conflict);
                     self.backtrack(level);
                     if learnt.len() == 1 {
@@ -590,7 +720,7 @@ impl Solver {
                     self.clause_increment /= 0.999;
                     if self.conflicts >= stop_at
                         || self.conflicts.is_multiple_of(256)
-                            && (Instant::now() >= deadline
+                            && (crate::cli_io::past(deadline)
                                 || self.arena.len() > self.literal_budget)
                     {
                         self.backtrack(0);
@@ -598,7 +728,9 @@ impl Solver {
                     }
                 } else {
                     if conflicts >= budget {
-                        self.backtrack(0);
+                        self.target_size = 0;
+                        let level = self.reuse_level(assumptions.len());
+                        self.backtrack(level);
                         break;
                     }
                     if self.learnts >= maximum_learnts + self.trail.len() {
@@ -606,30 +738,123 @@ impl Solver {
                         maximum_learnts += maximum_learnts / 10;
                     }
                     let mut next = None;
-                    while let Some(candidate) = self.heap_pop() {
-                        if self.value[candidate as usize] == UNASSIGNED {
-                            next = Some(candidate);
-                            break;
+                    while (self.decision_level() as usize) < assumptions.len() {
+                        let assumption = assumptions[self.decision_level() as usize];
+                        match self.literal_value(assumption) {
+                            1 => self.limits.push(self.trail.len()),
+                            -1 => {
+                                self.failed = self.analyze_final(negate(assumption));
+                                self.backtrack(0);
+                                return Outcome::Unsatisfiable;
+                            }
+                            _ => {
+                                next = Some(assumption);
+                                break;
+                            }
                         }
                     }
-                    let Some(index) = next else {
+                    if next.is_none() {
+                        while let Some(candidate) = self.heap_pop() {
+                            if self.value[candidate as usize] == UNASSIGNED {
+                                let target = self.target[candidate as usize];
+                                let polarity = if target != UNASSIGNED {
+                                    target > 0
+                                } else {
+                                    self.phase[candidate as usize]
+                                };
+                                next = Some(if polarity {
+                                    positive(candidate)
+                                } else {
+                                    negative(candidate)
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    let Some(literal) = next else {
                         return Outcome::Satisfiable;
                     };
                     self.decisions += 1;
-                    if self.decisions.is_multiple_of(4096) && Instant::now() >= deadline {
+                    if self.decisions.is_multiple_of(4096) && crate::cli_io::past(deadline) {
                         self.backtrack(0);
                         return Outcome::Stopped;
                     }
                     self.limits.push(self.trail.len());
-                    let literal = if self.phase[index as usize] {
-                        positive(index)
-                    } else {
-                        negative(index)
-                    };
                     self.assign(literal, NO_REASON);
                 }
             }
         }
+    }
+
+    /// Forget the branching heuristic: activities to zero and saved phases to false, as in a fresh solver. Clauses and
+    /// learned clauses stay.
+    pub fn reset_heuristics(&mut self) {
+        self.backtrack(0);
+        self.activity.iter_mut().for_each(|value| *value = 0.0);
+        self.phase.iter_mut().for_each(|value| *value = false);
+        self.target.iter_mut().for_each(|value| *value = UNASSIGNED);
+        self.target_size = 0;
+        self.increment = 1.0;
+        self.heap.clear();
+        self.position.iter_mut().for_each(|value| *value = u32::MAX);
+        for index in 0..self.value.len() as u32 {
+            self.heap_insert(index);
+        }
+    }
+
+    /// At decision level 0, drop every clause a level-0 literal satisfies and renumber the rest, so that clauses
+    /// retired by a unit (such as the cell bounds of a smaller domain) no longer take memory or propagation time.
+    pub fn simplify(&mut self) {
+        self.backtrack(0);
+        if self.inconsistent {
+            return;
+        }
+        if self.propagate().is_some() {
+            self.inconsistent = true;
+            return;
+        }
+        // Level-0 implications are never explained again (analysis skips level 0), so their reasons can go.
+        for &literal in &self.trail {
+            self.reason[variable(literal)] = NO_REASON;
+        }
+        // Compact in place: kept clauses only move towards the front, so no second copy of the arena is needed.
+        let mut renumber = vec![u32::MAX; self.headers.len()];
+        let mut kept = 0usize;
+        let mut write = 0usize;
+        let mut learnts = 0;
+        for (index, slot) in renumber.iter_mut().enumerate() {
+            let header = self.headers[index];
+            if header.deleted {
+                continue;
+            }
+            let start = header.start as usize;
+            let end = start + header.length as usize;
+            if self.arena[start..end]
+                .iter()
+                .any(|&literal| self.literal_value(literal) == 1)
+            {
+                continue;
+            }
+            self.arena.copy_within(start..end, write);
+            *slot = kept as u32;
+            self.headers[kept] = Header {
+                start: write as u32,
+                ..header
+            };
+            write += header.length as usize;
+            kept += 1;
+            learnts += usize::from(header.learnt);
+        }
+        self.arena.truncate(write);
+        self.headers.truncate(kept);
+        for watchers in &mut self.watches {
+            watchers.retain_mut(|watch| {
+                let next = renumber[watch.clause as usize];
+                watch.clause = next;
+                next != u32::MAX
+            });
+        }
+        self.learnts = learnts;
     }
 }
 
@@ -722,5 +947,188 @@ mod tests {
             solver.solve(Instant::now() + Duration::from_secs(30)),
             Outcome::Unsatisfiable
         );
+    }
+
+    #[test]
+    fn restarts_that_keep_the_trail_keep_the_answers() {
+        // Seven pigeons in six holes: unsatisfiable after many restarts.
+        let (pigeons, holes) = (7u32, 6u32);
+        let index = |pigeon: u32, hole: u32| pigeon * holes + hole;
+        let mut solver = Solver::new((pigeons * holes) as usize);
+        for pigeon in 0..pigeons {
+            solver.add_clause(
+                &(0..holes)
+                    .map(|hole| positive(index(pigeon, hole)))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        for hole in 0..holes {
+            for first in 0..pigeons {
+                for second in first + 1..pigeons {
+                    solver
+                        .add_clause(&[negative(index(first, hole)), negative(index(second, hole))]);
+                }
+            }
+        }
+        assert_eq!(
+            solver.solve(Instant::now() + Duration::from_secs(60)),
+            Outcome::Unsatisfiable
+        );
+        assert!(solver.conflicts > 300, "{}", solver.conflicts);
+        // Random 3-SAT near the threshold with a planted solution: satisfiable, and every clause holds in the model.
+        let mut next = generator();
+        let mut conflicts = 0;
+        for _ in 0..20 {
+            let variables = 200u32;
+            let planted: Vec<bool> = (0..variables).map(|_| next() & 1 == 1).collect();
+            let mut clauses = Vec::new();
+            while clauses.len() < 850 {
+                let clause: Vec<Lit> = (0..3)
+                    .map(|_| ((next() % variables as u64) as u32) << 1 | (next() & 1) as u32)
+                    .collect();
+                if clause
+                    .iter()
+                    .any(|&literal| planted[(literal >> 1) as usize] == (literal & 1 == 0))
+                {
+                    clauses.push(clause);
+                }
+            }
+            let mut solver = Solver::new(variables as usize);
+            for clause in &clauses {
+                solver.add_clause(clause);
+            }
+            assert_eq!(
+                solver.solve(Instant::now() + Duration::from_secs(60)),
+                Outcome::Satisfiable
+            );
+            for clause in &clauses {
+                assert!(
+                    clause
+                        .iter()
+                        .any(|&literal| solver.model_value(literal >> 1) == (literal & 1 == 0))
+                );
+            }
+            conflicts += solver.conflicts;
+        }
+        // Enough conflicts that restarts keep part of the trail.
+        assert!(conflicts > 2000, "{conflicts}");
+    }
+
+    fn random_clauses(
+        next: &mut impl FnMut() -> u64,
+        variables: u32,
+        count: usize,
+    ) -> Vec<Vec<Lit>> {
+        (0..count)
+            .map(|_| {
+                let width = 1 + (next() % 3) as usize;
+                (0..width)
+                    .map(|_| ((next() % variables as u64) as u32) << 1 | (next() & 1) as u32)
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn generator() -> impl FnMut() -> u64 {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        }
+    }
+
+    #[test]
+    fn assumptions_and_their_cores_agree_with_brute_force() {
+        let mut next = generator();
+        for round in 0..400 {
+            let variables = 4 + (round % 8) as u32;
+            let count = (variables as u64 * (1 + next() % 3)) as usize;
+            let clauses = random_clauses(&mut next, variables, count);
+            let assumptions: Vec<Lit> = (0..1 + next() % 3)
+                .map(|_| ((next() % variables as u64) as u32) << 1 | (next() & 1) as u32)
+                .collect();
+            let mut solver = Solver::new(variables as usize);
+            let mut consistent = true;
+            for clause in &clauses {
+                consistent &= solver.add_clause(clause);
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let outcome = solver.solve_assuming(&assumptions, deadline, u64::MAX);
+            let mut with_units = clauses.clone();
+            with_units.extend(assumptions.iter().map(|&literal| vec![literal]));
+            let expected = brute(variables, &with_units);
+            assert_eq!(
+                outcome == Outcome::Satisfiable,
+                expected,
+                "{clauses:?} {assumptions:?}"
+            );
+            if outcome == Outcome::Satisfiable {
+                for &literal in &assumptions {
+                    assert_eq!(solver.model_value(literal >> 1), literal & 1 == 0);
+                }
+                continue;
+            }
+            // The core is a subset of the assumptions that is already contradictory with the clauses; an empty
+            // core means the clauses alone are unsatisfiable.
+            let core = solver.failed().to_vec();
+            assert!(core.iter().all(|literal| assumptions.contains(literal)));
+            let mut with_core = clauses.clone();
+            with_core.extend(core.iter().map(|&literal| vec![literal]));
+            assert!(
+                !brute(variables, &with_core),
+                "{clauses:?} {assumptions:?} {core:?}"
+            );
+            if core.is_empty() {
+                assert!(!consistent || !brute(variables, &clauses));
+            }
+            // The solver stays usable: without assumptions it answers as brute force does.
+            let plain = solver.solve_assuming(&[], deadline, u64::MAX);
+            assert_eq!(plain == Outcome::Satisfiable, brute(variables, &clauses));
+        }
+    }
+
+    #[test]
+    fn new_variables_units_and_simplification_keep_the_answers() {
+        let mut next = generator();
+        for round in 0..300 {
+            let variables = 3 + (round % 6) as u32;
+            let mut solver = Solver::new(variables as usize);
+            let mut clauses = random_clauses(&mut next, variables, variables as usize);
+            for clause in &clauses {
+                solver.add_clause(clause);
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            solver.solve_limited(deadline, 5);
+            // Grow by three variables and add clauses over all of them, then a unit and a simplification.
+            let first = solver.add_variables(3);
+            assert_eq!(first, variables);
+            let total = variables + 3;
+            let more = random_clauses(&mut next, total, total as usize);
+            for clause in &more {
+                solver.add_clause(clause);
+            }
+            clauses.extend(more);
+            let unit = ((next() % total as u64) as u32) << 1 | (next() & 1) as u32;
+            solver.add_clause(&[unit]);
+            clauses.push(vec![unit]);
+            solver.simplify();
+            if round % 2 == 0 {
+                solver.reset_heuristics();
+            }
+            let outcome = solver.solve(deadline);
+            let expected = brute(total, &clauses);
+            assert_eq!(outcome == Outcome::Satisfiable, expected, "{clauses:?}");
+            if expected {
+                for clause in &clauses {
+                    assert!(
+                        clause
+                            .iter()
+                            .any(|&literal| solver.model_value(literal >> 1) == (literal & 1 == 0))
+                    );
+                }
+            }
+        }
     }
 }

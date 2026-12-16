@@ -17,11 +17,15 @@ use std::sync::OnceLock;
 
 use fang_supervisor::Fault;
 
-use super::protocol::{self, ContractError, HEADER};
+#[cfg(test)]
+use super::protocol::HEADER;
+use super::protocol::{self, ContractError};
 use crate::pattern::{Pattern, group};
 
 pub const FILE_BYTES: u64 = 1 << 20;
 pub const TOTAL_BYTES: u64 = 4 << 20;
+/// The cited producer's flag that gives premise discovery the whole time limit; only --check none passes it.
+pub const DISCOVERY_WHOLE_LIMIT: &str = "--discovery-whole-limit";
 pub const INPUTS: &[u8] =
     b"accepted-inputs-unsatisfiable (native checker; compiler/runtime trusted)\n";
 pub const CANDIDATE: &[u8] = b"candidate-certificate: unchecked signed bundle task\n";
@@ -56,12 +60,47 @@ fn cited_header(bytes: &[u8]) -> bool {
             rest = &rest[digits + 1..];
         }
     }
-    rest == b")" && bytes[newline + 1..].starts_with(HEADER)
+    rest == b")" && protocol::certificate_version(&bytes[newline + 1..]).is_some()
+}
+
+/// Version of the bare certificate or the certificate after a canonical citation line.
+pub fn certificate_version(bytes: &[u8]) -> Option<u64> {
+    protocol::certificate_version(bytes).or_else(|| {
+        if !cited_header(bytes) {
+            return None;
+        }
+        let newline = bytes.iter().position(|&byte| byte == b'\n')?;
+        protocol::certificate_version(&bytes[newline + 1..])
+    })
 }
 pub const NOT_INSTALLED: &str = "Inputs with roles other than axiom need the signed bundle checker, which is not \
                                  installed here. No other path was tried.";
 pub const TSTP_UNAVAILABLE: &str = "TSTP output is not yet available for inputs with conjectures or other non-axiom \
                                     roles; rerun with --output status. No fallback was performed.";
+/// TPTP requires a derivation to discharge the assumptions it uses; Fang's derivations do not.
+pub const TSTP_ASSUMPTION: &str = "TSTP output is not available for input with the role assumption: a TPTP \
+                                   derivation must discharge every assumption it uses, and Fang's derivations do \
+                                   not; rerun with --output status. No fallback was performed.";
+
+/// The number of assumption formulas in the captured files, including excluded formulas.
+pub fn assumption_count(files: &[BundleFile]) -> usize {
+    roles(files)
+        .iter()
+        .filter(|role| role.as_str() == "assumption")
+        .count()
+}
+
+/// Count file contents without claiming excluded formulas were used as premises.
+pub fn assumption_note(count: u64) -> String {
+    if count == 1 {
+        "Input files contain 1 formula with the role assumption; selected assumptions are treated as premises"
+            .to_string()
+    } else {
+        format!(
+            "Input files contain {count} formulas with the role assumption; selected assumptions are treated as premises"
+        )
+    }
+}
 
 struct Compiled {
     listing: Pattern,
@@ -111,10 +150,10 @@ pub struct Statement {
 }
 
 impl Statement {
-    /// The role of an annotated formula, the second argument without surrounding whitespace.
+    /// The role of an annotated formula, the second argument without surrounding layout.
     pub fn role(&self) -> Option<String> {
         if (self.keyword == b"fof" || self.keyword == b"cnf") && self.arguments.len() >= 2 {
-            return Some(String::from_utf8_lossy(self.arguments[1].trim_ascii()).into_owned());
+            return Some(String::from_utf8_lossy(trim_layout(&self.arguments[1])).into_owned());
         }
         None
     }
@@ -124,7 +163,7 @@ impl Statement {
         if self.keyword != b"include" {
             return None;
         }
-        let text = self.arguments.first()?.trim_ascii();
+        let text = trim_layout(self.arguments.first()?);
         if text.len() < 2 || text[0] != b'\'' || text[text.len() - 1] != b'\'' {
             return None;
         }
@@ -147,12 +186,32 @@ impl Statement {
     }
 }
 
+/// TPTP white space as the Lean lexer reads it (`Fang.TptpCandidate.whitespace`): the space and the bytes 9 to 13.
+/// `trim_ascii` would keep the vertical tab.
+const LAYOUT: &[u8] = b" \t\r\n\x0b\x0c";
+
+fn trim_layout(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|byte| !LAYOUT.contains(byte))
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|byte| !LAYOUT.contains(byte))
+        .map_or(start, |index| index + 1);
+    &bytes[start..end]
+}
+
+/// Skips layout and comments. A `%` comment ends at CR or LF, as in the Lean lexer (`TptpLexical.piece`).
 fn skip_layout(data: &[u8], mut index: usize) -> usize {
     while index < data.len() {
-        if b" \t\r\n\x0b\x0c".contains(&data[index]) {
+        if LAYOUT.contains(&data[index]) {
             index += 1;
         } else if data[index] == b'%' {
-            index = match data[index..].iter().position(|&byte| byte == b'\n') {
+            index = match data[index..]
+                .iter()
+                .position(|&byte| byte == b'\n' || byte == b'\r')
+            {
                 Some(offset) => index + offset + 1,
                 None => data.len(),
             };
@@ -426,6 +485,20 @@ pub enum Listing {
     Rejected(String),
 }
 
+/// Unchecked runs list goals with the Rust producer. Its successful listing has the checker's
+/// wire format, while refusals use the producer's error protocol.
+pub fn producer_listing(
+    record: &fang_json::Object,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<Listing, ContractError> {
+    if protocol::normal(record)? == 0 {
+        listing(record, stdout, stderr)
+    } else {
+        producer_outcome(record, stdout, stderr).map(|status| Listing::Rejected(status.to_string()))
+    }
+}
+
 fn number(bytes: &[u8]) -> Option<u64> {
     std::str::from_utf8(bytes).ok()?.parse().ok()
 }
@@ -437,40 +510,107 @@ pub fn listing(
     stderr: &[u8],
 ) -> Result<Listing, ContractError> {
     let code = protocol::normal(record)?;
-    let patterns = compiled();
     if code == 0 && stderr.is_empty() {
-        if let Some(captures) = patterns.listing.fullmatch(stdout) {
-            let count = group(stdout, &captures, 1).and_then(number);
-            let body = group(stdout, &captures, 2).unwrap_or_default();
-            let mut items = Vec::new();
-            for line in body.split_inclusive(|&byte| byte == b'\n') {
-                if let Some(row) = patterns.listed.fullmatch(line) {
-                    let values: Vec<Option<u64>> = (1..=3)
-                        .map(|index| group(line, &row, index).and_then(number))
-                        .collect();
-                    if let [Some(index), Some(file), Some(statement)] = values[..] {
-                        items.push((index, file, statement));
-                    }
-                }
-            }
-            let ordered = items
-                .iter()
-                .enumerate()
-                .all(|(position, item)| item.0 == position as u64);
-            if count == Some(items.len() as u64) && ordered {
-                return Ok(Listing::Listed(
-                    items
-                        .into_iter()
-                        .map(|(_, file, statement)| (file, statement))
-                        .collect(),
-                ));
-            }
+        if let Some(items) = parse_listing(stdout) {
+            return Ok(Listing::Listed(items));
         }
         return Err(ContractError(
             "Malformed signed checker goal listing".to_string(),
         ));
     }
     Ok(Listing::Rejected(rejection(code, stdout, stderr, true)?))
+}
+
+/// A listing in the checker's wire format: `goals N` and N ordered `goal I item F S` lines, nothing else.
+fn parse_listing(stdout: &[u8]) -> Option<Vec<Item>> {
+    let patterns = compiled();
+    let captures = patterns.listing.fullmatch(stdout)?;
+    let count = group(stdout, &captures, 1).and_then(number);
+    let body = group(stdout, &captures, 2).unwrap_or_default();
+    let mut items = Vec::new();
+    for line in body.split_inclusive(|&byte| byte == b'\n') {
+        if let Some(row) = patterns.listed.fullmatch(line) {
+            let values: Vec<Option<u64>> = (1..=3)
+                .map(|index| group(line, &row, index).and_then(number))
+                .collect();
+            if let [Some(index), Some(file), Some(statement)] = values[..] {
+                items.push((index, file, statement));
+            }
+        }
+    }
+    let ordered = items
+        .iter()
+        .enumerate()
+        .all(|(position, item)| item.0 == position as u64);
+    (count == Some(items.len() as u64) && ordered).then(|| {
+        items
+            .into_iter()
+            .map(|(_, file, statement)| (file, statement))
+            .collect()
+    })
+}
+
+/// The envelope of a first producer call (`fang_saturation::first_call`): its listing, its classification lines and
+/// the length of the envelope, after which the task's own output starts. None when the output has no envelope (a
+/// listing failure, which keeps the `--goals` contract). The classification lines must follow the task order up to
+/// the first task that is not EPR.
+pub type Envelope = (Vec<Item>, Vec<(String, super::epr::Class)>, usize);
+
+pub fn first_envelope(stdout: &[u8]) -> Result<Option<Envelope>, ContractError> {
+    const HEADER: &[u8] = b"first 1\n";
+    let Some(body) = stdout.strip_prefix(HEADER) else {
+        return Ok(None);
+    };
+    let malformed = || ContractError("Malformed first producer call envelope".to_string());
+    let mut lines = body.split_inclusive(|&byte| byte == b'\n');
+    let mut listing = Vec::new();
+    let count = lines
+        .next()
+        .and_then(|line| line.strip_prefix(b"goals "))
+        .and_then(|rest| rest.strip_suffix(b"\n"))
+        .and_then(number)
+        .ok_or_else(malformed)?;
+    listing.extend_from_slice(format!("goals {count}\n").as_bytes());
+    for _ in 0..count {
+        listing.extend_from_slice(lines.next().ok_or_else(malformed)?);
+    }
+    let listed = parse_listing(&listing).ok_or_else(malformed)?;
+    let tasks: Vec<String> = if listed.is_empty() {
+        vec!["inputs".to_string()]
+    } else {
+        (0..listed.len())
+            .map(|index| format!("goal-{index}"))
+            .collect()
+    };
+    let mut classes = Vec::new();
+    loop {
+        let line = lines.next().ok_or_else(malformed)?;
+        if line == b"end\n" {
+            break;
+        }
+        let rest = line.strip_prefix(b"class ").ok_or_else(malformed)?;
+        let task = tasks.get(classes.len()).ok_or_else(malformed)?;
+        let class = rest
+            .strip_prefix(task.as_bytes())
+            .and_then(|rest| rest.strip_prefix(b" "))
+            .ok_or_else(malformed)?;
+        let class = if class == b"epr\n" {
+            super::epr::Class::Epr
+        } else {
+            super::epr::classification(Some(0), class, b"")
+                .or_else(|_| super::epr::classification(Some(2), b"", class))
+                .map_err(|_| malformed())?
+        };
+        if classes
+            .last()
+            .is_some_and(|(_, last)| *last != super::epr::Class::Epr)
+        {
+            return Err(malformed());
+        }
+        classes.push((task.clone(), class));
+    }
+    let length = stdout.len() - lines.map(<[u8]>::len).sum::<usize>();
+    Ok(Some((listed, classes, length)))
 }
 
 /// The status of a checker rejection. Only input reading can give an input status; a task rejection is an
@@ -567,11 +707,14 @@ pub fn producer_outcome_for(
     let code = protocol::normal(record)?;
     let patterns = compiled();
     let (header, notice) = match producer {
-        Producer::LegacyBundle => (stdout.starts_with(HEADER), CANDIDATE),
-        Producer::NamedSingle => (stdout.starts_with(HEADER), SINGLE_CANDIDATE),
+        Producer::LegacyBundle => (protocol::certificate_version(stdout).is_some(), CANDIDATE),
+        Producer::NamedSingle => (
+            protocol::certificate_version(stdout).is_some(),
+            SINGLE_CANDIDATE,
+        ),
         Producer::CitedBundle => (cited_header(stdout), CANDIDATE),
     };
-    if code == 0 && header && stderr == notice {
+    if header && protocol::candidate_contract(code, certificate_version(stdout), stderr, notice) {
         return Ok("candidate");
     }
     if !stdout.is_empty() {
@@ -581,6 +724,9 @@ pub fn producer_outcome_for(
     }
     if code == 2 && patterns.unknown.is_full(stderr) {
         return Ok("GaveUp");
+    }
+    if protocol::saturation_claim(code, stdout, stderr) {
+        return Ok("saturated");
     }
     if code == 1 && patterns.error_line.is_full(stderr) {
         let kind = stderr
@@ -670,6 +816,89 @@ mod tests {
     }
 
     #[test]
+    fn a_percent_comment_ends_at_carriage_return() {
+        let found = statements(b"fof(a,axiom,p).% c\rfof(b,conjecture,q).\nfof(c,axiom,r).");
+        let roles: Vec<_> = found.iter().filter_map(Statement::role).collect();
+        assert_eq!(roles, ["axiom", "conjecture", "axiom"]);
+    }
+
+    #[test]
+    fn vertical_tab_and_form_feed_are_layout_around_roles_and_includes() {
+        let data = b"\x0b\x0c fof(a,\x0b\x0caxiom\x0c\x0b,p).\x0cfof(b,\x0bconjecture\x0c,q).\x0binclude(\x0c'A.ax'\x0b).";
+        let found = statements(data);
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].role().as_deref(), Some("axiom"));
+        assert_eq!(found[1].role().as_deref(), Some("conjecture"));
+        assert_eq!(found[2].include().as_deref(), Some("A.ax"));
+        assert_eq!(trim_layout(b"\x0b\x0c\t \r\n"), b"");
+        assert_eq!(trim_layout(b"\x0bx y\x0c"), b"x y");
+    }
+
+    #[test]
+    fn unchecked_listing_uses_the_producer_error_protocol() {
+        assert!(
+            matches!(producer_listing(&exited(0), b"goals 0\n", b"").unwrap(), Listing::Listed(items) if items.is_empty())
+        );
+        assert!(
+            matches!(producer_listing(&exited(1), b"", b"error: modes mixed goal modes\n").unwrap(), Listing::Rejected(status) if status == "Inappropriate")
+        );
+        assert!(producer_listing(&exited(0), b"goals 2\ngoal 0 item 0 1\n", b"").is_err());
+        assert!(producer_listing(&exited(0), b"goals 0\n", b"unexpected\n").is_err());
+    }
+
+    #[test]
+    fn assumption_roles_are_counted_and_route_signed() {
+        let file = |data: &[u8]| BundleFile {
+            root: "base".to_string(),
+            path: "input".to_string(),
+            location: None,
+            data: data.to_vec(),
+        };
+        let files = [
+            file(b"fof(a, assumption, p).\n% assumption\nfof(b,axiom,assumption)."),
+            file(b"cnf(c,assumption,q(X)).fof(d,hypothesis,r)."),
+        ];
+        assert_eq!(assumption_count(&files), 2);
+        assert_eq!(route(&files[..1], false), "signed");
+        let plain = [file(b"fof(a,axiom,assumption).fof(b,axiom,~assumption).")];
+        assert_eq!(assumption_count(&plain), 0);
+        assert_eq!(route(&plain, false), "single");
+        assert_eq!(
+            assumption_note(1),
+            "Input files contain 1 formula with the role assumption; selected assumptions are treated as premises"
+        );
+        assert!(TSTP_ASSUMPTION.is_ascii());
+    }
+
+    #[test]
+    fn a_saturation_claim_is_its_own_producer_outcome() {
+        let line: &[u8] = b"saturation: complete given=3 active=2
+";
+        for producer in [
+            Producer::LegacyBundle,
+            Producer::NamedSingle,
+            Producer::CitedBundle,
+        ] {
+            assert_eq!(
+                producer_outcome_for(&exited(8), b"", line, producer).unwrap(),
+                "saturated"
+            );
+            assert!(producer_outcome_for(&exited(8), b"x", line, producer).is_err());
+            assert!(producer_outcome_for(&exited(2), b"", line, producer).is_err());
+            assert!(
+                producer_outcome_for(
+                    &exited(8),
+                    b"",
+                    b"saturation: complete
+",
+                    producer
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn producer_contracts() {
         let candidate = [HEADER, b"  (final 0)\n)\n"].concat();
         assert_eq!(
@@ -689,6 +918,21 @@ mod tests {
             .unwrap(),
             "ResourceOut"
         );
+        // A certificate over the checker's byte bound is a resource stop on both signed routes; earlier producers
+        // printed it under the kind word `internal`.
+        let bytes = "Serialization(Resource(\"expanded certificate byte limit\"))";
+        for (producer, detail) in [
+            (Producer::CitedBundle, format!("Signed({bytes})")),
+            (Producer::NamedSingle, bytes.to_string()),
+        ] {
+            for kind in ["resource", "internal"] {
+                let line = format!("error: {kind} {detail}\n");
+                assert_eq!(
+                    producer_outcome_for(&exited(1), b"", line.as_bytes(), producer).unwrap(),
+                    "ResourceOut"
+                );
+            }
+        }
         // The tptp1000 differential's SWV421-1.460: an encoding limit is a resource bound, not an Error.
         assert_eq!(
             producer_outcome(

@@ -1,0 +1,13 @@
+case	certificates	checker_accepted
+original	542	542
+garbage	542	0
+truncated	542	0
+final-step	542	0
+final-parent	542	0
+parent-claim	510	0
+eq-factor-claim	4	0
+definition	169	0
+component-definition	169	0
+split-part	169	0
+dropped-dependency	169	0
+version-8-checker	169	0

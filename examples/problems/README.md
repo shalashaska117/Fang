@@ -1,11 +1,23 @@
 # Small example problems
 
-`socrates.p` says in FOF that every human is mortal and that Socrates is human, and conjectures that Socrates is mortal. Fang reports `Theorem` after the signed checker accepts a refutation of the negated conjecture.
+Run these from the repository root after [installing Fang](../../docs/USAGE.md#build). The default mode checks the answer with compiled Lean.
 
-`equality.p` says that the morning star equals the evening star and that the morning star is bright, and conjectures that the evening star is bright. Fang reports `Theorem`; the proof uses equality.
+```sh
+fang examples/problems/socrates.p --output tstp
+fang examples/problems/countermodel.p --output tstp
+fang examples/problems/equality.p --output tstp
+fang examples/problems/mortality.p --output tstp
+fang examples/problems/open-world.p --output tstp
+```
 
-`mortality.p` gives the same facts as three CNF clauses together with the clause that Socrates is not mortal. The clauses are inconsistent, so Fang reports `Unsatisfiable`, and `--output tstp` prints the refutation.
+| Problem | Expected status | Document | Why |
+| --- | --- | --- | --- |
+| [socrates.p](socrates.p) | Theorem | CNFRefutation | The rule applies to Socrates because he is human. |
+| [countermodel.p](countermodel.p) | CounterSatisfiable | FiniteModel | Without the rule, Socrates can be human and fail to be mortal. |
+| [equality.p](equality.p) | Theorem | CNFRefutation | The morning star and the evening star name the same object. |
+| [mortality.p](mortality.p) | Unsatisfiable | CNFRefutation | The clauses include both the rule and a denial of its conclusion for Socrates. |
+| [open-world.p](open-world.p) | Satisfiable | FiniteModel | Removing the denial leaves two consistent clauses. |
 
-`open-world.p` keeps only the first two clauses of `mortality.p`. The clauses have a finite model. Fang can report `Satisfiable` after the compiled Lean model checker accepts one; `--output tstp` requests its `FiniteModel` document.
+Look for both `% SZS output start` and `% SZS output end`. The [output rules](../../docs/USAGE.md#tstp-output) explain when Fang can return a checked status without a document.
 
 Copyright (c) 2026 Pietro Pellegrino. These examples use the project's BSD 3-Clause license.

@@ -55,10 +55,12 @@ pub fn load_map(
 }
 
 /// `crate_names(root, check)`: directory names under crates/ of the version-8 workspace.
+/// Crates the map records elsewhere (such as tools/fang-clause-learning) are not among them.
 pub fn crate_names(root: &Path, check: Check<'_>) -> Result<BTreeSet<String>, Error> {
     let map = load_map(root, RUST_MAP, RUST_SCHEMA, check)?;
     Ok(object(get(&map, "crates")?)?
         .keys()
+        .filter_map(|name| name.strip_prefix("crates/"))
         .map(|name| name.rsplit('/').next().unwrap_or(name).to_owned())
         .collect())
 }

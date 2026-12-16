@@ -36,16 +36,17 @@ pub fn native_limits() -> Limits {
     limits.preprocessing.max_declarations = 65_536;
     limits.preprocessing.max_functions = 83_412;
     limits.preprocessing.max_skolem_symbols = 30_675;
-    let stored = 7_943_814;
-    limits.preprocessing.core.max_formula_depth = 2_984;
+    let stored = 16_000_000;
+    limits.preprocessing.core.max_formula_depth = 4_096;
+    limits.preprocessing.core.max_formula_nodes = 20_000;
     limits.preprocessing.core.max_stored_nodes = stored;
-    limits.preprocessing.core.max_operations = 16_000_000;
+    limits.preprocessing.core.max_operations = 32_000_000;
     limits.preprocessing.core.max_clauses = stored;
     limits.preprocessing.core.max_literals = stored;
     limits.max_predicates = 74_339;
     // The checker refuses a certificate above its certificateLimit, so the producer stops there.
     limits.search.input.max_proof_bytes = 5_081_233;
-    limits.max_bridge_literals = 256;
+    limits.use_bridge_width(fang_tptp_expanded_integration::final_limits::BRIDGE_LITERALS);
     limits
 }
 

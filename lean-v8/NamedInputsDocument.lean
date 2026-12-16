@@ -245,6 +245,23 @@ def inputsDocumentOf (output : InputsOutput) (values : List Roles.Bytes.Entry) (
     Expanded.capText (String.join (rows.map (· ++ "\n")) ++ group ++ String.join rowTexts)
   else .error "export-error: document names are not distinct"
 
+/-- `inputsDocumentOf` with the distinct-names test made by `FangFastNodup.nodupNames`. -/
+def inputsDocumentOfFast (output : InputsOutput) (values : List Roles.Bytes.Entry) (file : String)
+    (functions : Body.Names) (groupLabel : String) (labels : List String) : Except String String := do
+  let names ← NamedExport.attach (expandedOutput output) functions
+  if FangFastNodup.nodupNames (inputsNames (values.map (fun entry => entry.original.name)) groupLabel labels) then
+    let rows ← values.mapM (GoalRows.entryRow file)
+    let parents ← (groupParents values).mapM Expanded.parentText
+    let group ← Expanded.sapRow names output.replay.problem groupLabel parents
+    let rowTexts ← Rows.render names groupLabel labels (Expanded.rows (expandedOutput output))
+    Expanded.capText (String.join (rows.map (· ++ "\n")) ++ group ++ String.join rowTexts)
+  else .error "export-error: document names are not distinct"
+
+/-- Compiled code calls `inputsDocumentOfFast` for `inputsDocumentOf`: equal on every argument. -/
+@[csimp] theorem inputsDocumentOf_eq_fast : @inputsDocumentOf = @inputsDocumentOfFast := by
+  funext output values file functions groupLabel labels
+  simp only [inputsDocumentOf, inputsDocumentOfFast, FangFastNodup.ite_nodupNames]
+
 def inputsDocument (limit maxDepth : Nat) (bytes : List UInt8) (maximumBytes : Nat) (proof : String)
     (limits : FangOriginalReplay.Limits) (threshold maximumPredicates maximumLiterals : Aeneas.Std.Usize) (file : String)
     (functions : Body.Names) (groupLabel : String) (labels : List String) : Except String String := do

@@ -11,7 +11,9 @@ use std::sync::OnceLock;
 
 use fang_json::{ParseLimits, Value};
 
-use super::protocol::{self, ContractError, HEADER, RESOURCE, adapter_resources, input_pattern};
+#[cfg(test)]
+use super::protocol::HEADER;
+use super::protocol::{self, ContractError, RESOURCE, adapter_resources, input_pattern};
 use super::signed;
 use crate::pattern::{Pattern, group};
 
@@ -192,14 +194,25 @@ pub fn producer_outcome(
 ) -> Result<Outcome, ContractError> {
     let code = protocol::normal(record)?;
     let patterns = compiled();
-    if code == 0 || code == 2 {
+    if code == 0 || code == 2 || code == 6 || code == protocol::SATURATION_EXIT {
         let (first, rest) = match stderr.iter().position(|&byte| byte == b'\n') {
             Some(at) => (&stderr[..at], &stderr[at + 1..]),
             None => (stderr, &b""[..]),
         };
         let info = bundle_info(first)?;
-        if code == 0 && stdout.starts_with(HEADER) && rest == CANDIDATE {
+        if protocol::candidate_contract(
+            code,
+            protocol::certificate_version(stdout),
+            rest,
+            CANDIDATE,
+        ) {
             return Ok(Outcome::Candidate(info));
+        }
+        if protocol::saturation_claim(code, stdout, rest) {
+            return Ok(Outcome::Status(
+                "saturated".to_string(),
+                "The search saturated under a complete configuration".to_string(),
+            ));
         }
         if code == 2 && stdout.is_empty() && patterns.unknown.is_full(rest) {
             return Ok(Outcome::Status(
@@ -368,6 +381,27 @@ mod tests {
         assert!(!needs_bundle(
             b"fof(a,axiom,![X,Y]:(p(X,Y) | q(f(X,Y)))). cnf(b,axiom,(p(a,b)))."
         ));
+    }
+
+    #[test]
+    fn a_saturation_claim_follows_the_bundle_line() {
+        let info = format!(
+            r#"{{"bundle_sha256": "{}", "files": [["base", "p.p"]], "declarations": 1, "objects": 0}}"#,
+            "0".repeat(64)
+        );
+        let stderr = [
+            info.as_bytes(),
+            b"
+",
+            b"saturation: complete given=3 active=3
+",
+        ]
+        .concat();
+        assert!(matches!(
+            producer_outcome(&exited(8), b"", &stderr).unwrap(),
+            Outcome::Status(status, _) if status == "saturated"
+        ));
+        assert!(producer_outcome(&exited(8), b"x", &stderr).is_err());
     }
 
     #[test]

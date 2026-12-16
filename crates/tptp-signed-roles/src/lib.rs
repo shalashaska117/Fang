@@ -10,6 +10,9 @@ use fang::syntax::{Clause as NumericClause, deduplicate};
 use fang_equality_inference_core::Clause;
 use fang_tptp_full_frontend_candidate::{EncodedBody, Role};
 
+/// Width at equality conversion, independent of the FOF distribution budget.
+pub const BRIDGE_LITERALS: usize = 512;
+
 #[derive(Clone, Debug)]
 pub struct Limits {
     pub input: fang_tptp_full_frontend_candidate::Limits,
@@ -32,15 +35,15 @@ impl Default for Limits {
     /// The parser counts formula nodes, binders and term nodes per formula, on the lowered tree the Skolem core receives, so it takes the core's per-formula bounds. Its formula height stays 64, the height the decoders of round one read; the record's height applies to the cores. The parser's other counts and the other search limits have no counterpart in the record. `tests/native_limits.rs` compares every record field.
     fn default() -> Self {
         let core = fang_quantified_fof_core::Limits {
-            max_formula_depth: 2_984,
-            max_formula_nodes: 10_000,
+            max_formula_depth: 4_096,
+            max_formula_nodes: 20_000,
             max_term_depth: 64,
             max_input_term_nodes: 100_000,
             max_clauses: 1_000,
             max_literals_per_clause: 256,
             max_literals: 100_000,
-            max_stored_nodes: 7_943_814,
-            max_operations: 16_000_000,
+            max_stored_nodes: 16_000_000,
+            max_operations: 32_000_000,
             max_binders: 10_000,
         };
         let mut input = fang_tptp_full_frontend_candidate::Limits::default();
@@ -55,7 +58,7 @@ impl Default for Limits {
         Self {
             input,
             max_predicates: 74_339,
-            max_bridge_literals: 256,
+            max_bridge_literals: BRIDGE_LITERALS,
             skolem: fang_skolem_core::Limits {
                 core,
                 max_declarations: 65_536,
@@ -63,13 +66,13 @@ impl Default for Limits {
                 max_skolem_symbols: 30_675,
             },
             removal: fang_binder_removal_core::Limits {
-                max_formula_depth: 2_984,
+                max_formula_depth: 4_096,
                 max_operations: 5_000_000,
                 max_output_nodes: 1_000_000,
             },
             clausification: fang_fof_core::Limits {
-                max_formula_depth: 2_984,
-                max_formula_nodes: 10_000,
+                max_formula_depth: 4_096,
+                max_formula_nodes: 20_000,
                 max_term_depth: 64,
                 max_input_term_nodes: 100_000,
                 max_clauses: 36_045,
@@ -123,6 +126,10 @@ pub struct Prepared {
     pub predicate_arities: Vec<usize>,
     /// One entry per declaration of the task, in the order its clauses appear in `clauses`. CNF items without a clause and FOF blocks that clausify to nothing get an empty range.
     pub origins: Vec<Origin>,
+    /// The number of original function symbols: the first entries of `function_arities`; the Skolem functions follow.
+    pub original_functions: usize,
+    /// The number of original predicate symbols: the first entries of `predicate_arities`; naming predicates follow.
+    pub original_predicates: usize,
 }
 
 /// The declaration behind a run of prepared clauses.
@@ -136,6 +143,9 @@ pub struct Origin {
     pub positive: bool,
     /// The clauses this declaration produced.
     pub clauses: std::ops::Range<usize>,
+    /// The bundle file the declaration was read from, 0 being the top-level problem file. None outside a bundle
+    /// and for the generated distinct-object disequalities; only the bundle preparation sets it.
+    pub file: Option<usize>,
 }
 
 enum Item {
@@ -235,6 +245,7 @@ pub fn prepare_task(
             "Skolemizer changed declaration count or predicate signature",
         ));
     }
+    let original_functions = signature.functions.len();
     let function_arities = skolem.signature.functions;
     let mut formulas = skolem.formulas.into_iter();
     let mut ordinary = Vec::new();
@@ -264,6 +275,7 @@ pub fn prepare_task(
             role,
             positive,
             clauses: start..ordinary.len(),
+            file: None,
         });
     }
     if formulas.next().is_some() {
@@ -277,6 +289,7 @@ pub fn prepare_task(
                 .map_err(Error::Conversion)?,
         );
     }
+    let original_count = original_predicates.len();
     Ok(Prepared {
         goal,
         signs,
@@ -284,6 +297,8 @@ pub fn prepare_task(
         function_arities,
         predicate_arities: original_predicates,
         origins,
+        original_functions,
+        original_predicates: original_count,
     })
 }
 
@@ -392,6 +407,12 @@ pub fn error_kind(error: &Error) -> &'static str {
         Error::Removal(_) => "removal",
         Error::Clausification(_) => "clausification",
         Error::Conversion(_) => "conversion",
+        // The Lean probe covers preparation. Later budget stops include search and serialization.
+        Error::Serialization(fang_equality_search::Error::Resource(_))
+        | Error::Search(fang_equality_search::PreparedError::Resource(_))
+        | Error::Search(fang_equality_search::PreparedError::Search(
+            fang_equality_search::Error::Resource(_),
+        )) => "resource",
         Error::Search(_)
         | Error::Serialization(_)
         | Error::WrongTraceVersion

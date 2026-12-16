@@ -2,6 +2,54 @@
 // Staged with the extracted naming core as a module of signed-roles.
 use super::*;
 
+/// Read a CNF-shaped NNF without copying the prefixes of long conjunctions.
+/// The two stacks preserve left-to-right order. Moving each literal also moves
+/// its arguments, whose size and depth were checked before binder removal.
+fn direct_block(
+    formula: fang_fof_core::Nnf,
+    limits: &fang_fof_core::Limits,
+) -> Option<Vec<NumericClause>> {
+    use fang_fof_core::Nnf;
+    let mut clauses = vec![formula];
+    let mut literals = Vec::new();
+    let mut output = Vec::new();
+    let mut count = 0usize;
+    while let Some(node) = clauses.pop() {
+        if let Nnf::And(left, right) = node {
+            clauses.push(*right);
+            clauses.push(*left);
+            continue;
+        }
+        if output.len() >= limits.max_clauses {
+            return None;
+        }
+        literals.push(node);
+        let mut clause = Vec::new();
+        while let Some(part) = literals.pop() {
+            match part {
+                Nnf::Or(left, right) => {
+                    literals.push(*right);
+                    literals.push(*left);
+                }
+                Nnf::Literal(value) => {
+                    count = count.checked_add(1)?;
+                    if clause.len() >= limits.max_literals_per_clause
+                        || count > limits.max_literals
+                        || count > limits.max_operations / 2
+                        || count.checked_add(output.len())? >= limits.max_stored_nodes
+                    {
+                        return None;
+                    }
+                    clause.push(value);
+                }
+                _ => return None,
+            }
+        }
+        output.push(clause);
+    }
+    Some(output)
+}
+
 fn nnf_below(formula: &fang_fof_core::Nnf, first: u32) -> bool {
     match formula {
         fang_fof_core::Nnf::Literal(literal) => literal.predicate < first,
@@ -94,6 +142,8 @@ pub fn prepare_task_named(
             "Skolemizer changed declaration count or predicate signature",
         ));
     }
+    let original_functions = signature.functions.len();
+    let original_count = original_predicates.len();
     let function_arities = skolem.signature.functions;
     let mut formulas = skolem.formulas.into_iter();
     let first = reservation
@@ -118,22 +168,34 @@ pub fn prepare_task_named(
                 if !nnf_below(&removed.formula, first) {
                     return Err(Error::Internal("block predicate reaches named range"));
                 }
-                let block = fang_fof_core::naming::name_then_clausify(
+                use fang_fof_core::{Error as CnfError, Resource};
+                let result = fang_fof_core::naming::name_then_clausify(
                     &removed.formula,
                     threshold,
                     next,
                     &limits.clausification,
                     Default::default(),
-                )
-                .map_err(Error::Clausification)?;
-                next = block.next;
-                named_arities.extend(
-                    block
-                        .definitions
-                        .iter()
-                        .map(|definition| definition.arguments.len()),
                 );
-                ordinary.extend(block.clauses.iter().map(deduplicate));
+                let clauses = match result {
+                    Ok(block) => {
+                        next = block.next;
+                        named_arities.extend(
+                            block
+                                .definitions
+                                .iter()
+                                .map(|definition| definition.arguments.len()),
+                        );
+                        block.clauses
+                    }
+                    // This is the same fallback as replayBlock in NamedReplay.lean. If the
+                    // input needs distribution, retain the original resource refusal.
+                    Err(
+                        error @ CnfError::Resource(Resource::StoredNodes | Resource::Operations),
+                    ) => direct_block(removed.formula, &limits.clausification)
+                        .ok_or(Error::Clausification(error))?,
+                    Err(error) => return Err(Error::Clausification(error)),
+                };
+                ordinary.extend(clauses.iter().map(deduplicate));
             }
         }
         origins.push(Origin {
@@ -141,6 +203,7 @@ pub fn prepare_task_named(
             role,
             positive,
             clauses: start..ordinary.len(),
+            file: None,
         });
     }
     if formulas.next().is_some() {
@@ -184,6 +247,8 @@ pub fn prepare_task_named(
         function_arities,
         predicate_arities: original_predicates,
         origins,
+        original_functions,
+        original_predicates: original_count,
     })
 }
 
@@ -191,6 +256,40 @@ pub fn prepare_task_named(
 mod tests {
     use super::*;
     const INPUT: &[u8] = b"fof(a,axiom,![X,Y]:((p(X)&q(X)&r(X))|(s(Y)&t(Y)&u(Y)))).";
+
+    #[test]
+    fn direct_replay_preserves_order_origins_equality_and_names() {
+        let input = b"fof(a,axiom,![X]:((p(X)|~q(X)|p(X)) & (q(X)|X=c) & r(X))).fof(b,axiom,t).";
+        let mut limits = Limits::default();
+        let expected = prepare_task_named(input, Selection::Inputs, &limits, 8).unwrap();
+        // Six literals, three clauses, twelve traversal credits. Both
+        // budgets are too small for the copying algorithm.
+        limits.clausification.max_operations = 12;
+        limits.clausification.max_stored_nodes = 9;
+        let got = prepare_task_named(input, Selection::Inputs, &limits, 8).unwrap();
+        assert_eq!(got.clauses, expected.clauses);
+        assert_eq!(got.origins, expected.origins);
+        assert_eq!(got.predicate_arities, expected.predicate_arities);
+        for field in 0..5 {
+            let mut short = limits.clone();
+            let c = &mut short.clausification;
+            match field {
+                0 => c.max_operations = 11,
+                1 => c.max_stored_nodes = 8,
+                2 => c.max_literals = 5,
+                3 => c.max_literals_per_clause = 2,
+                _ => c.max_clauses = 2,
+            }
+            assert!(matches!(
+                prepare_task_named(input, Selection::Inputs, &short, 8),
+                Err(Error::Clausification(_))
+            ));
+        }
+        assert!(matches!(
+            prepare_task_named(INPUT, Selection::Inputs, &limits, 8),
+            Err(Error::Clausification(_))
+        ));
+    }
 
     #[test]
     fn naming_reduces_distribution_and_extends_predicate_table() {

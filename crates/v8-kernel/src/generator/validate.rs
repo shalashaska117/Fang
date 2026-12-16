@@ -341,8 +341,8 @@ pub(crate) fn validate(witness: &Value, source: &[u8], certificate: &[u8]) -> Ou
         "sealed pair byte cap",
     )?;
     require(
-        source.is_ascii() && certificate.is_ascii(),
-        "ASCII pair required",
+        std::str::from_utf8(source).is_ok() && certificate.is_ascii(),
+        "UTF-8 source and ASCII certificate required",
     )?;
     let names = [
         "schema",

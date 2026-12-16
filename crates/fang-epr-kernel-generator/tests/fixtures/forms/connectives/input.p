@@ -1,0 +1,1 @@
+fof(a,axiom,(p<=>q)).fof(b,axiom,(p<~>q)).fof(c,axiom,(r~|s)).fof(d,axiom,(r~&s)).fof(e,axiom,(r<=s)).

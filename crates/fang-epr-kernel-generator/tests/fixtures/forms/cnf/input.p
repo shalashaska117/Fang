@@ -1,0 +1,1 @@
+cnf(a,axiom,(p(X)|q|X=c)).cnf(b,axiom,~p(c)).cnf(c,axiom,~q).cnf(d,axiom,c!=c).
